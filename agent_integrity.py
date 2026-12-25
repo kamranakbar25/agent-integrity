@@ -172,6 +172,38 @@ class ExecutionCancelled(ExecutionError):
     code = "EXECUTION_CANCELLED"
 
 
+class ResourceLockAcquisitionTimeout(ExecutionError):
+    code = "RESOURCE_LOCK_TIMEOUT"
+
+    def __init__(self, resource_key, timeout_seconds):
+        self.resource_key = resource_key
+        self.timeout_seconds = timeout_seconds
+        self.timed_out = True
+        self.execution_may_have_committed = False
+        self.retryable = True
+        self.failure_phase = "pre_execution"
+
+        super().__init__(
+            f"Timed out waiting for resource lock: {resource_key}"
+        )
+
+
+class ToolConcurrencyAcquisitionTimeout(ExecutionError):
+    code = "TOOL_CONCURRENCY_TIMEOUT"
+
+    def __init__(self, tool_name, timeout_seconds):
+        self.tool_name = tool_name
+        self.timeout_seconds = timeout_seconds
+        self.timed_out = True
+        self.execution_may_have_committed = False
+        self.retryable = True
+        self.failure_phase = "pre_execution"
+
+        super().__init__(
+            f"Timed out waiting for concurrency slot: {tool_name}"
+        )
+
+
 class ToolError(ExecutionError):
     code = "TOOL_ERROR"
 
@@ -6231,6 +6263,384 @@ class ResilientToolExecutor:
 
 
 
+
+@dataclass(frozen=True)
+class ExecutionTimeoutReport:
+    execution_id: str
+    tool_name: str
+    success: bool
+    output: Any
+    timed_out: bool
+    uncertain: bool
+    execution_may_have_committed: bool
+    worker_completion_unknown: bool
+    failure_phase: str | None
+    final_error: str | None
+    timeout_seconds: float
+    started_at: str
+    finished_at: str
+    duration_seconds: float
+
+    attempts: int = 0
+    idempotency_key: str | None = None
+    idempotency_replayed: bool = False
+    retry_exhausted: bool = False
+    retry_records: tuple = ()
+
+    def to_dict(self):
+        return {
+            "execution_id": self.execution_id,
+            "tool_name": self.tool_name,
+            "success": self.success,
+            "output": safe_copy(self.output),
+            "timed_out": self.timed_out,
+            "uncertain": self.uncertain,
+            "execution_may_have_committed": (
+                self.execution_may_have_committed
+            ),
+            "worker_completion_unknown": (
+                self.worker_completion_unknown
+            ),
+            "failure_phase": self.failure_phase,
+            "final_error": self.final_error,
+            "timeout_seconds": self.timeout_seconds,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "duration_seconds": self.duration_seconds,
+            "attempts": self.attempts,
+            "idempotency_key": self.idempotency_key,
+            "idempotency_replayed": self.idempotency_replayed,
+            "retry_exhausted": self.retry_exhausted,
+            "retry_records": [
+                record.to_dict()
+                if callable(getattr(record, "to_dict", None))
+                else safe_copy(record)
+                for record in self.retry_records
+            ],
+        }
+
+
+
+
+class ExecutionTimeoutExecutor:
+    """
+    Adds caller-side timeout reporting while tracking both
+    background worker completion and actual execution outcome.
+
+    Worker completion and tool execution success are separate
+    states. A worker can finish normally while its tool report
+    indicates success=False.
+    """
+
+    def __init__(self, executor, timeout_seconds):
+        if not callable(getattr(executor, "execute", None)):
+            raise ValidationError(
+                "executor must provide an execute method"
+            )
+
+        if (
+            isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not math.isfinite(timeout_seconds)
+            or timeout_seconds <= 0
+        ):
+            raise ValidationError(
+                "timeout_seconds must be a finite positive number"
+            )
+
+        self.executor = executor
+        self.timeout_seconds = float(timeout_seconds)
+
+        self._guard = threading.RLock()
+        self._history = []
+        self._workers = {}
+
+        self._total_executions = 0
+        self._total_timeouts = 0
+        self._late_completions = 0
+        self._late_failures = 0
+        self._late_unknown_outcomes = 0
+
+    @staticmethod
+    def _execution_success(result):
+        """
+        Return True/False when the execution report exposes
+        a boolean success field. Otherwise return None.
+        """
+        if isinstance(result, Mapping):
+            value = result.get("success")
+        else:
+            value = getattr(result, "success", None)
+
+        return value if isinstance(value, bool) else None
+
+    @staticmethod
+    def _serialize_result(result):
+        if callable(getattr(result, "to_dict", None)):
+            return result.to_dict()
+
+        return safe_copy(result)
+
+    def _record_late_outcome_locked(self, worker):
+        """
+        Record a late execution outcome exactly once.
+
+        Must be called while holding self._guard.
+        """
+        if (
+            not worker["timed_out"]
+            or not worker["worker_completed"]
+            or worker["late_outcome_recorded"]
+        ):
+            return
+
+        worker["late_outcome_recorded"] = True
+
+        success = worker["execution_succeeded"]
+
+        if success is True:
+            self._late_completions += 1
+        elif success is False:
+            self._late_failures += 1
+        else:
+            self._late_unknown_outcomes += 1
+
+    def execute(self, request, *args, **kwargs):
+        tool_name = getattr(request, "tool_name", None)
+
+        if not isinstance(tool_name, str) or not tool_name:
+            raise ValidationError(
+                "request must contain a valid tool_name"
+            )
+
+        execution_id = new_id("timeout")
+        started_at = utc_timestamp()
+        started_clock = monotonic_timestamp()
+
+        completed = threading.Event()
+
+        worker_state = {
+            "execution_id": execution_id,
+            "tool_name": tool_name,
+            "status": "running",
+            "worker_completed": False,
+            "execution_succeeded": None,
+            "execution_status": "unknown",
+            "late_outcome_recorded": False,
+            "result": None,
+            "error": None,
+            "started_at": started_at,
+            "finished_at": None,
+            "timed_out": False,
+        }
+
+        def worker():
+            try:
+                result = self.executor.execute(
+                    request,
+                    *args,
+                    **kwargs,
+                )
+
+                success = self._execution_success(result)
+
+                with self._guard:
+                    worker_state["result"] = result
+                    worker_state["status"] = "completed"
+                    worker_state["execution_succeeded"] = success
+
+                    if success is True:
+                        worker_state["execution_status"] = "succeeded"
+                    elif success is False:
+                        worker_state["execution_status"] = "failed"
+                    else:
+                        worker_state["execution_status"] = "unknown"
+
+            except BaseException as exc:
+                with self._guard:
+                    worker_state["error"] = (
+                        f"{type(exc).__name__}: {exc}"
+                    )
+                    worker_state["status"] = "failed"
+                    worker_state["execution_succeeded"] = False
+                    worker_state["execution_status"] = "failed"
+
+            finally:
+                finished_at = utc_timestamp()
+
+                with self._guard:
+                    worker_state["finished_at"] = finished_at
+                    worker_state["worker_completed"] = True
+
+                    self._record_late_outcome_locked(worker_state)
+
+                completed.set()
+
+        thread = threading.Thread(
+            target=worker,
+            name=f"agent-integrity-{execution_id}",
+            daemon=True,
+        )
+
+        with self._guard:
+            self._total_executions += 1
+            self._workers[execution_id] = worker_state
+
+        try:
+            thread.start()
+        except Exception:
+            with self._guard:
+                self._workers.pop(execution_id, None)
+            raise
+
+        finished_in_time = completed.wait(
+            timeout=self.timeout_seconds
+        )
+
+        duration = elapsed_time(started_clock)
+
+        if finished_in_time:
+            with self._guard:
+                result = worker_state["result"]
+                error = worker_state["error"]
+                status = worker_state["status"]
+
+            if status == "failed":
+                raise ExecutionError(
+                    f"Background execution failed: {error}"
+                )
+
+            if result is None:
+                raise ExecutionError(
+                    "Background execution returned no report"
+                )
+
+            return result
+
+        # Caller timed out. The worker may still be running.
+        with self._guard:
+            worker_state["timed_out"] = True
+            self._total_timeouts += 1
+
+            # Handle the race where the worker completed between
+            # Event.wait() returning False and acquiring this lock.
+            self._record_late_outcome_locked(worker_state)
+
+        return ExecutionTimeoutReport(
+            execution_id=execution_id,
+            tool_name=tool_name,
+            success=False,
+            output=None,
+            timed_out=True,
+            uncertain=True,
+            execution_may_have_committed=True,
+            worker_completion_unknown=True,
+            failure_phase="handler",
+            final_error=(
+                f"Execution exceeded timeout of "
+                f"{self.timeout_seconds} seconds. "
+                f"Background worker may still be running."
+            ),
+            timeout_seconds=self.timeout_seconds,
+            started_at=started_at,
+            finished_at=utc_timestamp(),
+            duration_seconds=duration,
+        )
+
+    def get_execution(self, execution_id):
+        require_non_empty_string(
+            execution_id,
+            "execution_id",
+        )
+
+        with self._guard:
+            worker = self._workers.get(execution_id)
+
+            if worker is None:
+                raise ValidationError(
+                    f"Unknown execution ID: {execution_id}"
+                )
+
+            return {
+                "execution_id": worker["execution_id"],
+                "tool_name": worker["tool_name"],
+                "status": worker["status"],
+                "worker_completed": worker["worker_completed"],
+                "execution_status": worker["execution_status"],
+                "execution_succeeded": worker["execution_succeeded"],
+                "timed_out": worker["timed_out"],
+                "result": self._serialize_result(worker["result"]),
+                "error": worker["error"],
+                "started_at": worker["started_at"],
+                "finished_at": worker["finished_at"],
+            }
+
+    def history(self, limit=None):
+        with self._guard:
+            items = list(self._workers.values())
+
+            if limit is not None:
+                if (
+                    isinstance(limit, bool)
+                    or not isinstance(limit, int)
+                    or limit < 0
+                ):
+                    raise ValidationError(
+                        "limit must be a non-negative integer"
+                    )
+
+                items = items[-limit:] if limit else []
+
+            return [
+                {
+                    "execution_id": item["execution_id"],
+                    "tool_name": item["tool_name"],
+                    "status": item["status"],
+                    "worker_completed": item["worker_completed"],
+                    "execution_status": item["execution_status"],
+                    "execution_succeeded": item["execution_succeeded"],
+                    "timed_out": item["timed_out"],
+                    "result": self._serialize_result(item["result"]),
+                    "error": item["error"],
+                    "started_at": item["started_at"],
+                    "finished_at": item["finished_at"],
+                }
+                for item in items
+            ]
+
+    def snapshot(self):
+        with self._guard:
+            workers = [
+                {
+                    "execution_id": worker["execution_id"],
+                    "tool_name": worker["tool_name"],
+                    "status": worker["status"],
+                    "worker_completed": worker["worker_completed"],
+                    "execution_status": worker["execution_status"],
+                    "execution_succeeded": worker["execution_succeeded"],
+                    "timed_out": worker["timed_out"],
+                    "started_at": worker["started_at"],
+                    "finished_at": worker["finished_at"],
+                }
+                for worker in self._workers.values()
+            ]
+
+            return {
+                "total_executions": self._total_executions,
+                "total_timeouts": self._total_timeouts,
+                "late_completions": self._late_completions,
+                "late_failures": self._late_failures,
+                "late_unknown_outcomes": self._late_unknown_outcomes,
+                "active_workers": sum(
+                    worker["status"] == "running"
+                    for worker in workers
+                ),
+                "workers": workers,
+            }
+
+
+
+
 @dataclass(frozen=True)
 class ConcurrentExecutionItem:
     index: int
@@ -6245,6 +6655,11 @@ class ConcurrentExecutionItem:
     duration_seconds: float
     argument_fingerprint: str
 
+    timed_out: bool = False
+    execution_may_have_committed: bool = False
+    worker_completion_unknown: bool = False
+    failure_phase: str | None = None
+
     def to_dict(self):
         return {
             "index": self.index,
@@ -6256,6 +6671,14 @@ class ConcurrentExecutionItem:
             "error": self.error,
             "duration_seconds": self.duration_seconds,
             "argument_fingerprint": self.argument_fingerprint,
+            "timed_out": self.timed_out,
+            "execution_may_have_committed": (
+                self.execution_may_have_committed
+            ),
+            "worker_completion_unknown": (
+                self.worker_completion_unknown
+            ),
+            "failure_phase": self.failure_phase,
         }
 
 
@@ -6275,6 +6698,8 @@ class ConcurrentExecutionReport:
     started_at: str
     finished_at: str
     duration_seconds: float
+    timed_out_count: int = 0
+    uncertain_count: int = 0
 
     def to_dict(self):
         return {
@@ -6303,6 +6728,8 @@ class ConcurrentExecutionReport:
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "duration_seconds": self.duration_seconds,
+            "timed_out_count": self.timed_out_count,
+            "uncertain_count": self.uncertain_count,
         }
 
 
@@ -6320,10 +6747,8 @@ class ConcurrentExecutionRunner:
       - Idempotency key conflict detection
       - Execution overlap measurement
       - Potential shared-resource conflict detection
-
-    Important:
-      Potential conflicts are observations, not proof
-      of an actual data race.
+      - Structured timeout reporting
+      - Side-effect uncertainty tracking
     """
 
     RESOURCE_KEYS = (
@@ -6338,7 +6763,7 @@ class ConcurrentExecutionRunner:
 
     def __init__(
         self,
-        executor: ResilientToolExecutor,
+        executor,
         max_workers: int = 10,
     ):
         if not callable(getattr(executor, "execute", None)):
@@ -6350,14 +6775,10 @@ class ConcurrentExecutionRunner:
             isinstance(max_workers, bool)
             or not isinstance(max_workers, int)
             or max_workers < 1
+            or max_workers > 256
         ):
             raise ValidationError(
-                "max_workers must be a positive integer"
-            )
-
-        if max_workers > 256:
-            raise ValidationError(
-                "max_workers cannot exceed 256"
+                "max_workers must be between 1 and 256"
             )
 
         self.executor = executor
@@ -6372,11 +6793,9 @@ class ConcurrentExecutionRunner:
 
         for key in ConcurrentExecutionRunner.RESOURCE_KEYS:
             if key in arguments:
-                value = arguments[key]
-
                 return (
                     key,
-                    canonical_json(value),
+                    canonical_json(arguments[key]),
                 )
 
         return None
@@ -6400,12 +6819,8 @@ class ConcurrentExecutionRunner:
         events = []
 
         for item in executions:
-            events.append(
-                (item.started_clock, 1)
-            )
-            events.append(
-                (item.finished_clock, -1)
-            )
+            events.append((item.started_clock, 1))
+            events.append((item.finished_clock, -1))
 
         # End events precede start events at equal timestamps.
         events.sort(
@@ -6426,7 +6841,7 @@ class ConcurrentExecutionRunner:
 
     def _analyze_duplicates(self, executions):
         groups = {}
-        conflicts = {}
+        conflicts = []
 
         for item in executions:
             key = item.idempotency_key
@@ -6524,6 +6939,151 @@ class ConcurrentExecutionRunner:
 
         return overlapping_pairs, potential_conflicts
 
+    @staticmethod
+    def _serialize_report(report):
+        serializer = getattr(report, "to_dict", None)
+
+        if callable(serializer):
+            return serializer()
+
+        if isinstance(report, Mapping):
+            return safe_copy(dict(report))
+
+        return safe_copy(report)
+
+    @staticmethod
+    def _get_report_field(report, field, default=None):
+        if isinstance(report, Mapping):
+            return report.get(field, default)
+
+        return getattr(report, field, default)
+
+    def _build_execution_item(
+        self,
+        index,
+        request,
+        key,
+        started_clock,
+        report=None,
+        error=None,
+    ):
+        finished_clock = monotonic_timestamp()
+
+        if report is not None:
+            success = bool(
+                self._get_report_field(
+                    report,
+                    "success",
+                    False,
+                )
+            )
+
+            final_error = self._get_report_field(
+                report,
+                "final_error",
+            )
+
+            timed_out = bool(
+                self._get_report_field(
+                    report,
+                    "timed_out",
+                    False,
+                )
+            )
+
+            execution_may_have_committed = bool(
+                self._get_report_field(
+                    report,
+                    "execution_may_have_committed",
+                    False,
+                )
+            )
+
+            worker_completion_unknown = bool(
+                self._get_report_field(
+                    report,
+                    "worker_completion_unknown",
+                    False,
+                )
+            )
+
+            failure_phase = self._get_report_field(
+                report,
+                "failure_phase",
+            )
+
+            if error is None:
+                error = final_error
+
+            serialized_report = self._serialize_report(
+                report
+            )
+
+        else:
+            success = False
+            serialized_report = None
+
+            timed_out = bool(
+                getattr(error, "timed_out", False)
+            )
+
+            execution_may_have_committed = bool(
+                getattr(
+                    error,
+                    "execution_may_have_committed",
+                    False,
+                )
+            )
+
+            worker_completion_unknown = bool(
+                getattr(
+                    error,
+                    "worker_completion_unknown",
+                    False,
+                )
+            )
+
+            failure_phase = getattr(
+                error,
+                "failure_phase",
+                None,
+            )
+
+            error = (
+                f"{type(error).__name__}: {error}"
+                if error is not None
+                else "Unknown execution failure"
+            )
+
+        fingerprint = object_fingerprint({
+            "tool_name": request.tool_name,
+            "arguments": request.arguments,
+        })
+
+        return ConcurrentExecutionItem(
+            index=index,
+            request_id=request.call_id,
+            tool_name=request.tool_name,
+            idempotency_key=key,
+            success=success,
+            report=serialized_report,
+            error=error,
+            started_clock=started_clock,
+            finished_clock=finished_clock,
+            duration_seconds=(
+                finished_clock - started_clock
+            ),
+            argument_fingerprint=fingerprint,
+            timed_out=timed_out,
+            execution_may_have_committed=(
+                execution_may_have_committed
+            ),
+            worker_completion_unknown=(
+                worker_completion_unknown
+            ),
+            failure_phase=failure_phase,
+        )
+
     def run(
         self,
         requests,
@@ -6557,6 +7117,7 @@ class ConcurrentExecutionRunner:
 
         if idempotency_keys is None:
             keys = [None] * len(requests)
+
         else:
             if not isinstance(
                 idempotency_keys,
@@ -6619,57 +7180,21 @@ class ConcurrentExecutionRunner:
                     retry_policy=retry_policy,
                 )
 
-                finished_clock = monotonic_timestamp()
-
-                return ConcurrentExecutionItem(
+                return self._build_execution_item(
                     index=index,
-                    request_id=request.call_id,
-                    tool_name=request.tool_name,
-                    idempotency_key=key,
-                    success=report.success,
-                    report=report.to_dict(),
-                    error=report.final_error,
+                    request=request,
+                    key=key,
                     started_clock=started_clock,
-                    finished_clock=finished_clock,
-                    duration_seconds=(
-                        finished_clock - started_clock
-                    ),
-                    argument_fingerprint=(
-                        object_fingerprint(
-                            {
-                                "tool_name": request.tool_name,
-                                "arguments": request.arguments,
-                            }
-                        )
-                    ),
+                    report=report,
                 )
 
             except Exception as error:
-                finished_clock = monotonic_timestamp()
-
-                return ConcurrentExecutionItem(
+                return self._build_execution_item(
                     index=index,
-                    request_id=request.call_id,
-                    tool_name=request.tool_name,
-                    idempotency_key=key,
-                    success=False,
-                    report=None,
-                    error=(
-                        f"{type(error).__name__}: {error}"
-                    ),
+                    request=request,
+                    key=key,
                     started_clock=started_clock,
-                    finished_clock=finished_clock,
-                    duration_seconds=(
-                        finished_clock - started_clock
-                    ),
-                    argument_fingerprint=(
-                        object_fingerprint(
-                            {
-                                "tool_name": request.tool_name,
-                                "arguments": request.arguments,
-                            }
-                        )
-                    ),
+                    error=error,
                 )
 
         results = [None] * len(requests)
@@ -6684,7 +7209,6 @@ class ConcurrentExecutionRunner:
                 for index in range(len(requests))
             }
 
-            # Release all submitted workers together.
             start_gate.set()
 
             for future, index in futures.items():
@@ -6706,6 +7230,15 @@ class ConcurrentExecutionRunner:
 
         maximum_concurrency = (
             self._measure_max_concurrency(results)
+        )
+
+        timed_out_count = sum(
+            item.timed_out for item in results
+        )
+
+        uncertain_count = sum(
+            item.execution_may_have_committed
+            for item in results
         )
 
         report = ConcurrentExecutionReport(
@@ -6735,6 +7268,8 @@ class ConcurrentExecutionRunner:
             started_at=overall_started_at,
             finished_at=finished_at,
             duration_seconds=total_duration,
+            timed_out_count=timed_out_count,
+            uncertain_count=uncertain_count,
         )
 
         with self._lock:
@@ -6781,12 +7316,19 @@ class ConcurrentExecutionRunner:
                 item.failure_count
                 for item in reports
             ),
+            "timed_out_requests": sum(
+                item.timed_out_count
+                for item in reports
+            ),
+            "uncertain_requests": sum(
+                item.uncertain_count
+                for item in reports
+            ),
             "runs": [
                 item.to_dict()
                 for item in reports
             ],
         }
-
 
 
 @dataclass(frozen=True)
@@ -7236,10 +7778,10 @@ class ConcurrentStressRunner:
 
 class ResourceLockManager:
     """
-    Thread-safe resource locks.
+    Thread-safe resource locks with bounded acquisition waits.
 
-    Requests targeting the same resource are serialized.
-    Requests targeting different resources can execute concurrently.
+    Same-resource operations are serialized.
+    Different resources can execute concurrently.
     """
 
     def __init__(self):
@@ -7247,14 +7789,35 @@ class ResourceLockManager:
         self._entries = {}
         self._total_acquisitions = 0
 
-    def run_with_locks(self, resource_keys, operation):
+    @staticmethod
+    def _validate_timeout(timeout):
+        if timeout is None:
+            return
+
+        if (
+            isinstance(timeout, bool)
+            or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout)
+            or timeout < 0
+        ):
+            raise ValidationError(
+                "timeout must be a finite non-negative number or None"
+            )
+
+    def run_with_locks(
+        self,
+        resource_keys,
+        operation,
+        timeout=None,
+    ):
         if not callable(operation):
             raise ValidationError("operation must be callable")
+
+        self._validate_timeout(timeout)
 
         keys = sorted(set(resource_keys))
         entries = []
 
-        # Register lock usage atomically.
         with self._guard:
             for key in keys:
                 entry = self._entries.get(key)
@@ -7270,11 +7833,31 @@ class ResourceLockManager:
                 entries.append((key, entry))
 
         acquired = []
+        deadline = (
+            None
+            if timeout is None
+            else time.monotonic() + timeout
+        )
 
         try:
-            # Consistent ordering prevents multi-resource deadlocks.
             for key, entry in entries:
-                entry["lock"].acquire()
+                if deadline is None:
+                    success = entry["lock"].acquire()
+                else:
+                    remaining = max(
+                        0.0,
+                        deadline - time.monotonic(),
+                    )
+                    success = entry["lock"].acquire(
+                        timeout=remaining
+                    )
+
+                if not success:
+                    raise ResourceLockAcquisitionTimeout(
+                        resource_key=key,
+                        timeout_seconds=timeout,
+                    )
+
                 acquired.append(entry)
 
             with self._guard:
@@ -7283,11 +7866,9 @@ class ResourceLockManager:
             return operation()
 
         finally:
-            # Release in reverse acquisition order.
             for entry in reversed(acquired):
                 entry["lock"].release()
 
-            # Remove unused lock entries safely.
             with self._guard:
                 for key, entry in entries:
                     entry["users"] -= 1
@@ -7315,10 +7896,13 @@ class ResourceLockManager:
 
 class ResourceLockingExecutor:
     """
-    Wraps a ResilientToolExecutor with resource-level locking.
+    Wraps an executor with resource-level locking.
 
-    Recognized resource fields are locked independently.
-    Multiple resource locks are acquired in deterministic order.
+    - Same-resource operations are serialized.
+    - Different resources can execute concurrently.
+    - Multiple locks are acquired in deterministic order.
+    - Lock acquisition can have a configurable timeout.
+    - Locks are always released, including when execution fails.
     """
 
     DEFAULT_RESOURCE_FIELDS = (
@@ -7336,6 +7920,7 @@ class ResourceLockingExecutor:
         executor,
         lock_manager=None,
         resource_fields=None,
+        lock_timeout=None,
     ):
         if not callable(getattr(executor, "execute", None)):
             raise ValidationError(
@@ -7359,10 +7944,18 @@ class ResourceLockingExecutor:
         normalized_fields = []
 
         for field in fields:
-            require_non_empty_string(field, "resource field")
+            require_non_empty_string(
+                field,
+                "resource field",
+            )
             normalized_fields.append(field)
 
-        self.resource_fields = tuple(sorted(set(normalized_fields)))
+        self.resource_fields = tuple(
+            sorted(set(normalized_fields))
+        )
+
+        ResourceLockManager._validate_timeout(lock_timeout)
+        self.lock_timeout = lock_timeout
 
     def get_resource_keys(self, request):
         arguments = getattr(request, "arguments", None)
@@ -7396,6 +7989,7 @@ class ResourceLockingExecutor:
     def execute(self, request, *args, **kwargs):
         resource_keys = self.get_resource_keys(request)
 
+        # No identifiable resource: execute without resource locking.
         if not resource_keys:
             return self.executor.execute(
                 request,
@@ -7403,6 +7997,7 @@ class ResourceLockingExecutor:
                 **kwargs,
             )
 
+        # Acquire all resource locks before execution.
         return self.lock_manager.run_with_locks(
             resource_keys,
             lambda: self.executor.execute(
@@ -7410,6 +8005,7 @@ class ResourceLockingExecutor:
                 *args,
                 **kwargs,
             ),
+            timeout=self.lock_timeout,
         )
 
     def snapshot(self):
@@ -7417,16 +8013,17 @@ class ResourceLockingExecutor:
 
 
 
-
 class ToolConcurrencyLimiter:
     """
     Enforces independent concurrency limits for individual tools.
 
-    Example:
-        {"payment": 2, "refund": 1}
-
-    Tools without an explicit limit use default_max_concurrent.
-    If the default is None, they remain unrestricted.
+    Features:
+        - Independent per-tool concurrency limits.
+        - Optional default concurrency limit.
+        - Configurable semaphore acquisition timeout.
+        - Exception-safe semaphore release.
+        - Accurate active and waiting request tracking.
+        - Automatic cleanup of unused tool entries.
     """
 
     def __init__(
@@ -7434,6 +8031,7 @@ class ToolConcurrencyLimiter:
         executor,
         max_concurrent_by_tool=None,
         default_max_concurrent=None,
+        acquisition_timeout=None,
     ):
         if not callable(getattr(executor, "execute", None)):
             raise ValidationError(
@@ -7468,16 +8066,25 @@ class ToolConcurrencyLimiter:
 
         for tool_name, limit in max_concurrent_by_tool.items():
             require_non_empty_string(tool_name, "tool name")
-            validate_limit(limit, f"limit for {tool_name}")
+            validate_limit(
+                limit,
+                f"limit for {tool_name}",
+            )
             normalized_limits[tool_name] = limit
+
+        ResourceLockManager._validate_timeout(
+            acquisition_timeout
+        )
 
         self.executor = executor
         self.max_concurrent_by_tool = normalized_limits
         self.default_max_concurrent = default_max_concurrent
+        self.acquisition_timeout = acquisition_timeout
 
         self._guard = threading.Lock()
         self._entries = {}
         self._total_acquisitions = 0
+        self._total_timeouts = 0
 
     def _get_limit(self, tool_name):
         return self.max_concurrent_by_tool.get(
@@ -7514,6 +8121,7 @@ class ToolConcurrencyLimiter:
                     "active": 0,
                     "max_observed": 0,
                     "acquisitions": 0,
+                    "timeouts": 0,
                 }
                 self._entries[tool_name] = entry
 
@@ -7528,8 +8136,22 @@ class ToolConcurrencyLimiter:
         acquired = False
 
         try:
-            entry["semaphore"].acquire()
-            acquired = True
+            if self.acquisition_timeout is None:
+                acquired = entry["semaphore"].acquire()
+            else:
+                acquired = entry["semaphore"].acquire(
+                    timeout=self.acquisition_timeout
+                )
+
+            if not acquired:
+                with self._guard:
+                    entry["timeouts"] += 1
+                    self._total_timeouts += 1
+
+                raise ToolConcurrencyAcquisitionTimeout(
+                    tool_name=tool_name,
+                    timeout_seconds=self.acquisition_timeout,
+                )
 
             with self._guard:
                 entry["active"] += 1
@@ -7567,6 +8189,7 @@ class ToolConcurrencyLimiter:
             return {
                 "active_tool_limits": len(self._entries),
                 "total_acquisitions": self._total_acquisitions,
+                "total_timeouts": self._total_timeouts,
                 "tools": {
                     tool_name: {
                         "limit": entry["limit"],
@@ -7574,6 +8197,7 @@ class ToolConcurrencyLimiter:
                         "waiting_or_active": entry["users"],
                         "max_observed": entry["max_observed"],
                         "acquisitions": entry["acquisitions"],
+                        "timeouts": entry["timeouts"],
                     }
                     for tool_name, entry in self._entries.items()
                 },
