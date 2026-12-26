@@ -5659,82 +5659,125 @@ class IdempotencyStore:
     ):
         """
         Resolve an uncertain operation after external reconciliation.
-
+    
         committed=True:
             External system confirms the operation committed.
             Store the confirmed output and mark completed.
-
+    
         committed=False:
             External system confirms no side effect occurred.
             Mark failed, allowing a controlled retry.
+    
+        All validation and serialization are performed before
+        mutating the stored record.
         """
+    
         require_non_empty_string(key, "idempotency key")
-
+    
         if not isinstance(committed, bool):
             raise ValidationError(
                 "committed must be a boolean"
             )
-
-        # Validate/copy before mutating the stored record.
+    
+        # Prepare output before touching stored state.
         stored_output = safe_copy(output) if committed else None
-
+    
+        # Prepare fingerprint before touching stored state.
+        output_fingerprint = (
+            json_fingerprint(stored_output)
+            if committed
+            else None
+        )
+    
         with self._condition:
+        
             record = self._records.get(key)
-
+    
             if record is None:
                 raise ValidationError(
                     f"Unknown idempotency key: {key}"
                 )
-
+    
             if record["status"] != "uncertain":
                 raise ValidationError(
                     "Only uncertain operations can be resolved"
                 )
-
-            history = record.setdefault(
+    
+            # Read existing history without mutating the record.
+            existing_history = record.get(
                 "resolution_history",
                 [],
             )
-
-            if not isinstance(history, list):
+    
+            if not isinstance(existing_history, list):
                 raise IdempotencyError(
                     "Invalid resolution history"
                 )
-
-            resolved_at = utc_timestamp()
+    
+            # Prepare all new values before committing changes.
             previous_status = record["status"]
-
+    
             if committed:
-                record["output"] = stored_output
-                record["status"] = "completed"
+                resulting_status = "completed"
                 decision = "confirmed_committed"
             else:
-                record["output"] = None
-                record["status"] = "failed"
+                resulting_status = "failed"
                 decision = "confirmed_not_committed"
-
-            record["error"] = None
-            record["finished_at"] = resolved_at
-            record["last_resolution_at"] = resolved_at
-            record["resolution_count"] = (
-                record.get("resolution_count", 0) + 1
+    
+            resolved_at = utc_timestamp()
+    
+            current_resolution_count = record.get(
+                "resolution_count",
+                0,
             )
-
-            history.append({
+    
+            if (
+                isinstance(current_resolution_count, bool)
+                or not isinstance(current_resolution_count, int)
+                or current_resolution_count < 0
+            ):
+                raise IdempotencyError(
+                    "Invalid resolution count"
+                )
+    
+            new_resolution_count = current_resolution_count + 1
+    
+            history_entry = {
                 "decision": decision,
                 "previous_status": previous_status,
-                "resulting_status": record["status"],
+                "resulting_status": resulting_status,
                 "resolved_at": resolved_at,
-                "output_fingerprint": (
-                    json_fingerprint(stored_output)
-                    if committed
-                    else None
-                ),
-            })
-
+                "output_fingerprint": output_fingerprint,
+            }
+    
+            # Create a new history list instead of modifying
+            # the existing list in-place.
+            new_history = list(existing_history)
+            new_history.append(history_entry)
+    
+            # ------------------------------------------------
+            # COMMIT: all potentially failing validation and
+            # serialization work has completed.
+            # ------------------------------------------------
+    
+            updated_record = dict(record)
+    
+            updated_record["output"] = stored_output
+            updated_record["status"] = resulting_status
+            updated_record["error"] = None
+            updated_record["finished_at"] = resolved_at
+            updated_record["last_resolution_at"] = resolved_at
+            updated_record["resolution_count"] = new_resolution_count
+            updated_record["resolution_history"] = new_history
+    
+            # Prepare return value before replacing stored record.
+            result = safe_copy(updated_record)
+    
+            self._records[key] = updated_record
+    
             self._condition.notify_all()
-
-            return safe_copy(record)
+    
+            return result
 
     def get(self, key: str):
         with self._lock:
