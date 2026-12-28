@@ -8660,6 +8660,7 @@ class AgentEventCollector:
 
         self.maximum_events = maximum_events
         self._events = []
+        self._reserved_events = 0
         self._lock = threading.RLock()
 
     def record_tool_call(
@@ -8673,6 +8674,7 @@ class AgentEventCollector:
         started_at=None,
         finished_at=None,
         metadata=None,
+        _reserved=False,
     ):
         event = AgentToolCallEvent(
             tool_name=tool_name,
@@ -8686,13 +8688,44 @@ class AgentEventCollector:
         )
 
         with self._lock:
-            if len(self._events) >= self.maximum_events:
+            if _reserved:
+                if self._reserved_events <= 0:
+                    raise ConfigurationError(
+                        "No reserved event slot is available"
+                    )
+                self._reserved_events -= 1
+            elif (
+                len(self._events) + self._reserved_events
+                >= self.maximum_events
+            ):
                 raise ExecutionLimitExceeded(
                     "Maximum adapter event capacity exceeded"
                 )
+
             self._events.append(event)
 
         return event
+
+    def reserve_slot(self):
+        with self._lock:
+            if (
+                len(self._events) + self._reserved_events
+                >= self.maximum_events
+            ):
+                raise ExecutionLimitExceeded(
+                    "Maximum adapter event capacity exceeded"
+                )
+
+            self._reserved_events += 1
+
+    def release_slot(self):
+        with self._lock:
+            if self._reserved_events <= 0:
+                raise ConfigurationError(
+                    "No reserved event slot is available to release"
+                )
+
+            self._reserved_events -= 1
 
     def snapshot(self):
         with self._lock:
@@ -8708,6 +8741,89 @@ class AgentEventCollector:
     def __len__(self):
         with self._lock:
             return len(self._events)
+
+
+class AgentToolCallRecorder:
+    """Executes tools and records their observed calls."""
+
+    def __init__(self, collector=None):
+        if collector is None:
+            collector = AgentEventCollector()
+
+        if not isinstance(collector, AgentEventCollector):
+            raise ConfigurationError(
+                "collector must be an AgentEventCollector"
+            )
+
+        self.collector = collector
+
+    def invoke(
+        self,
+        tool_name,
+        arguments,
+        tool,
+        *,
+        call_id=None,
+        metadata=None,
+    ):
+        validate_identifier(tool_name, "tool_name")
+
+        if not isinstance(arguments, Mapping):
+            raise ValidationError("Tool arguments must be a mapping")
+
+        if not callable(tool):
+            raise ConfigurationError("tool must be callable")
+
+        if metadata is None:
+            metadata = {}
+        elif not isinstance(metadata, Mapping):
+            raise ValidationError("Tool metadata must be a mapping")
+
+        if call_id is not None:
+            validate_identifier(call_id, "call_id")
+
+        normalized_arguments = normalize_json(dict(arguments))
+        normalized_metadata = normalize_json(dict(metadata))
+
+        # Reserve capacity before performing an external side effect.
+        self.collector.reserve_slot()
+        started_at = utc_timestamp()
+
+        try:
+            output = tool(**normalized_arguments)
+        except Exception as exc:
+            try:
+                self.collector.record_tool_call(
+                    tool_name,
+                    normalized_arguments,
+                    call_id=call_id,
+                    error=f"{type(exc).__name__}: {exc}",
+                    started_at=started_at,
+                    finished_at=utc_timestamp(),
+                    metadata=normalized_metadata,
+                    _reserved=True,
+                )
+            except Exception:
+                self.collector.release_slot()
+
+            raise
+
+        try:
+            self.collector.record_tool_call(
+                tool_name,
+                normalized_arguments,
+                call_id=call_id,
+                output=output,
+                started_at=started_at,
+                finished_at=utc_timestamp(),
+                metadata=normalized_metadata,
+                _reserved=True,
+            )
+        except Exception:
+            self.collector.release_slot()
+            raise
+
+        return output
 
 
 class AgentAdapter:
@@ -8730,6 +8846,197 @@ class AgentAdapter:
         raise NotImplementedError(
             "Agent adapters must implement run()"
         )
+
+
+
+class OpenAIAgentsAdapter(AgentAdapter):
+    """Adapter for the OpenAI Agents SDK using lifecycle hooks."""
+
+    def __init__(self, version=None, *, max_turns=None, run_config=None):
+        try:
+            from agents import Runner, RunHooks
+        except ImportError as exc:
+            raise ConfigurationError(
+                "OpenAI Agents SDK is optional. Install it with "
+                "'pip install openai-agents'."
+            ) from exc
+
+        if (
+            max_turns is not None
+            and (
+                isinstance(max_turns, bool)
+                or not isinstance(max_turns, int)
+                or max_turns <= 0
+            )
+        ):
+            raise ConfigurationError(
+                "max_turns must be a positive integer or None"
+            )
+
+        super().__init__(
+            framework="openai_agents",
+            version=version,
+        )
+
+        self._runner = Runner
+        self._run_hooks_base = RunHooks
+        self.max_turns = max_turns
+        self.run_config = run_config
+
+    def run(self, agent, input, *, context=None, events):
+        adapter = self
+
+        class IntegrityRunHooks(adapter._run_hooks_base):
+            def __init__(self):
+                self._pending = {}
+                self._lock = threading.RLock()
+
+            async def on_tool_start(self, context, agent, tool):
+                tool_name = (
+                    getattr(context, "tool_name", None)
+                    or getattr(tool, "name", None)
+                )
+                validate_identifier(tool_name, "tool_name")
+
+                raw_arguments = getattr(
+                    context,
+                    "tool_arguments",
+                    {},
+                )
+
+                if isinstance(raw_arguments, str):
+                    try:
+                        raw_arguments = json.loads(raw_arguments)
+                    except (TypeError, ValueError):
+                        raw_arguments = {
+                            "raw_arguments": raw_arguments
+                        }
+
+                if not isinstance(raw_arguments, Mapping):
+                    raw_arguments = {}
+
+                normalized_arguments = normalize_json(
+                    dict(raw_arguments)
+                )
+
+                raw_call_id = getattr(
+                    context,
+                    "tool_call_id",
+                    None,
+                )
+
+                call_id = (
+                    str(raw_call_id)
+                    if raw_call_id is not None
+                    else new_id("openai_call")
+                )
+
+                validate_identifier(call_id, "call_id")
+
+                # Reserve evidence capacity before the tool executes.
+                events.reserve_slot()
+
+                pending_key = (
+                    str(raw_call_id)
+                    if raw_call_id is not None
+                    else f"context:{id(context)}"
+                )
+
+                with self._lock:
+                    self._pending[pending_key] = {
+                        "tool_name": tool_name,
+                        "arguments": normalized_arguments,
+                        "call_id": call_id,
+                        "started_at": utc_timestamp(),
+                    }
+
+            async def on_tool_end(self, context, agent, tool, result):
+                raw_call_id = getattr(
+                    context,
+                    "tool_call_id",
+                    None,
+                )
+
+                pending_key = (
+                    str(raw_call_id)
+                    if raw_call_id is not None
+                    else f"context:{id(context)}"
+                )
+
+                with self._lock:
+                    pending = self._pending.pop(
+                        pending_key,
+                        None,
+                    )
+
+                if pending is None:
+                    return
+
+                metadata = {
+                    "source": "openai_agents",
+                    "observation": "tool_end_hook",
+                }
+
+                # The OpenAI Agents SDK default failure handler converts
+                # tool exceptions into this generic result string.
+                sdk_failure_message = (
+                    "An error occurred while running the tool."
+                )
+                error = None
+
+                if result == sdk_failure_message:
+                    normalized_output = None
+                    error = (
+                        "OpenAI Agents SDK reported tool execution failure; "
+                        "the default handler suppressed the original exception."
+                    )
+                    metadata["failure_handler"] = "openai_agents_default"
+                else:
+                    try:
+                        normalized_output = normalize_json(result)
+                    except Exception:
+                        normalized_output = None
+                        metadata["output_capture_error"] = (
+                            type(result).__name__
+                        )
+
+                try:
+                    events.record_tool_call(
+                        pending["tool_name"],
+                        pending["arguments"],
+                        call_id=pending["call_id"],
+                        output=normalized_output,
+                        error=error,
+                        started_at=pending["started_at"],
+                        finished_at=utc_timestamp(),
+                        metadata=metadata,
+                        _reserved=True,
+                    )
+                except Exception:
+                    events.release_slot()
+                    raise
+
+        hooks = IntegrityRunHooks()
+
+        kwargs = {
+            "context": context,
+            "hooks": hooks,
+        }
+
+        if self.max_turns is not None:
+            kwargs["max_turns"] = self.max_turns
+
+        if self.run_config is not None:
+            kwargs["run_config"] = self.run_config
+
+        result = self._runner.run_sync(
+            agent,
+            input,
+            **kwargs,
+        )
+
+        return getattr(result, "final_output", result)
+
 
 
 class CallableAgentAdapter(AgentAdapter):

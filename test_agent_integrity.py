@@ -1399,3 +1399,598 @@ def test_adapter_runner_rejects_non_adapter():
             {},
         )
 
+
+
+def test_adapter_runner_preserves_tool_events_when_adapter_fails():
+    class FailingRecordingAdapter(AgentAdapter):
+        def __init__(self):
+            super().__init__("failing_recording")
+
+        def run(self, agent, input, *, context=None, events):
+            events.record_tool_call(
+                "write_record",
+                {"record_id": "R-1"},
+                output={"accepted": True},
+            )
+            raise RuntimeError("failure after tool call")
+
+    result = AgentAdapterRunner().execute(
+        FailingRecordingAdapter(),
+        object(),
+        {},
+    )
+
+    assert result.success is False
+    assert result.error == "RuntimeError: failure after tool call"
+    assert len(result.tool_calls) == 1
+    assert result.tool_calls[0].tool_name == "write_record"
+    assert result.tool_calls[0].output == {"accepted": True}
+
+
+def test_adapter_runner_passes_context_to_adapter():
+    class ContextAdapter(AgentAdapter):
+        def __init__(self):
+            super().__init__("context_adapter")
+
+        def run(self, agent, input, *, context=None, events):
+            return {
+                "input": input,
+                "tenant": context["tenant"],
+            }
+
+    result = AgentAdapterRunner().execute(
+        ContextAdapter(),
+        object(),
+        {"task": "inspect"},
+        context={"tenant": "tenant-1"},
+    )
+
+    assert result.success is True
+    assert result.output == {
+        "input": {"task": "inspect"},
+        "tenant": "tenant-1",
+    }
+
+
+def test_adapter_registry_supports_explicit_overwrite():
+    registry = AgentAdapterRegistry()
+    first = CallableAgentAdapter("custom")
+    second = CallableAgentAdapter("custom", version="2")
+
+    registry.register(first)
+    registry.register(second, overwrite=True)
+
+    assert registry.get("custom") is second
+    assert registry.count() == 1
+
+
+def test_adapter_registry_unregisters_adapter():
+    registry = AgentAdapterRegistry()
+    adapter = CallableAgentAdapter("custom")
+    registry.register(adapter)
+
+    removed = registry.unregister("custom")
+
+    assert removed is adapter
+    assert registry.count() == 0
+
+    with pytest.raises(ConfigurationError):
+        registry.get("custom")
+
+
+def test_event_collector_collects_concurrent_tool_calls():
+    import threading
+
+    collector = AgentEventCollector()
+    worker_count = 20
+
+    threads = [
+        threading.Thread(
+            target=collector.record_tool_call,
+            args=(f"tool_{index}", {"index": index}),
+        )
+        for index in range(worker_count)
+    ]
+
+    for thread in threads:
+        thread.start()
+
+    for thread in threads:
+        thread.join()
+
+    events = collector.snapshot()
+
+    assert len(events) == worker_count
+    assert {event.arguments["index"] for event in events} == set(
+        range(worker_count)
+    )
+
+def test_adapter_runner_rejects_unserializable_input():
+    calls = []
+
+    def agent(value):
+        calls.append(value)
+        return {"ok": True}
+
+    result = AgentAdapterRunner().execute(
+        CallableAgentAdapter(),
+        agent,
+        object(),
+    )
+
+    assert result.success is False
+    assert result.output is None
+    assert result.error is not None
+    assert calls == []
+
+
+def test_adapter_runner_converts_unserializable_output_to_failure():
+    result = AgentAdapterRunner().execute(
+        CallableAgentAdapter(),
+        lambda value: object(),
+        {"task": "inspect"},
+    )
+
+    assert result.success is False
+    assert result.output is None
+    assert result.error is not None
+
+
+def test_adapter_runner_detaches_metadata_from_caller():
+    metadata = {
+        "tenant": "tenant-1",
+        "details": {"labels": ["production"]},
+    }
+
+    result = AgentAdapterRunner().execute(
+        CallableAgentAdapter(),
+        lambda value: {"ok": True},
+        {"task": "inspect"},
+        metadata=metadata,
+    )
+
+    metadata["details"]["labels"].append("mutated")
+
+    assert result.success is True
+    assert result.metadata == {
+        "tenant": "tenant-1",
+        "details": {"labels": ["production"]},
+    }
+
+
+def test_tool_call_recorder_captures_successful_calls():
+    from agent_integrity import AgentEventCollector, AgentToolCallRecorder
+
+    collector = AgentEventCollector()
+    recorder = AgentToolCallRecorder(collector)
+
+    result = recorder.invoke(
+        "create_record",
+        {"record_id": "R-1"},
+        lambda record_id: {"created": record_id},
+        call_id="call_1",
+        metadata={"source": "test"},
+    )
+
+    assert result == {"created": "R-1"}
+
+    events = collector.snapshot()
+    assert len(events) == 1
+
+    event = events[0]
+    assert event.tool_name == "create_record"
+    assert event.arguments == {"record_id": "R-1"}
+    assert event.call_id == "call_1"
+    assert event.output == {"created": "R-1"}
+    assert event.error is None
+    assert event.started_at is not None
+    assert event.finished_at is not None
+    assert event.metadata == {"source": "test"}
+
+
+def test_tool_call_recorder_captures_failure_and_reraises():
+    from agent_integrity import AgentEventCollector, AgentToolCallRecorder
+
+    collector = AgentEventCollector()
+    recorder = AgentToolCallRecorder(collector)
+
+    def failing_tool(value):
+        raise RuntimeError("tool execution failed")
+
+    with pytest.raises(RuntimeError, match="tool execution failed"):
+        recorder.invoke(
+            "unstable_tool",
+            {"value": 10},
+            failing_tool,
+        )
+
+    events = collector.snapshot()
+    assert len(events) == 1
+    assert events[0].tool_name == "unstable_tool"
+    assert events[0].error == "RuntimeError: tool execution failed"
+    assert events[0].output is None
+    assert events[0].finished_at is not None
+
+
+def test_tool_call_recorder_rejects_invalid_arguments_before_execution():
+    from agent_integrity import AgentEventCollector, AgentToolCallRecorder
+
+    collector = AgentEventCollector()
+    recorder = AgentToolCallRecorder(collector)
+    calls = []
+
+    def tool(**kwargs):
+        calls.append(kwargs)
+        return {"ok": True}
+
+    with pytest.raises(ValidationError):
+        recorder.invoke(
+            "safe_tool",
+            ["not", "a", "mapping"],
+            tool,
+        )
+
+    assert calls == []
+    assert len(collector) == 0
+
+
+def test_tool_recorder_rejects_full_collector_before_tool_execution():
+    from agent_integrity import AgentEventCollector, AgentToolCallRecorder
+
+    collector = AgentEventCollector(maximum_events=1)
+    collector.record_tool_call("existing_tool", {})
+
+    recorder = AgentToolCallRecorder(collector)
+    calls = []
+
+    def tool():
+        calls.append(True)
+        return {"ok": True}
+
+    with pytest.raises(ExecutionLimitExceeded):
+        recorder.invoke("new_tool", {}, tool)
+
+    assert calls == []
+    assert len(collector) == 1
+
+
+def test_tool_recorder_reserves_capacity_for_concurrent_calls():
+    from agent_integrity import AgentEventCollector, AgentToolCallRecorder
+
+    collector = AgentEventCollector(maximum_events=1)
+    recorder = AgentToolCallRecorder(collector)
+
+    started = threading.Event()
+    release = threading.Event()
+    first_errors = []
+    second_calls = []
+
+    def blocking_tool():
+        started.set()
+        if not release.wait(timeout=5):
+            raise RuntimeError("Test synchronization timed out")
+        return {"completed": True}
+
+    def first_worker():
+        try:
+            recorder.invoke("first_tool", {}, blocking_tool)
+        except Exception as exc:
+            first_errors.append(exc)
+
+    worker = threading.Thread(target=first_worker)
+    worker.start()
+
+    try:
+        assert started.wait(timeout=5)
+
+        with pytest.raises(ExecutionLimitExceeded):
+            recorder.invoke(
+                "second_tool",
+                {},
+                lambda: second_calls.append(True),
+            )
+
+        assert second_calls == []
+    finally:
+        release.set()
+        worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert first_errors == []
+    assert len(collector) == 1
+
+
+def test_openai_agents_adapter_captures_tool_events(monkeypatch):
+    import asyncio
+    import sys
+    import types
+
+    from agent_integrity import (
+        AgentEventCollector,
+        OpenAIAgentsAdapter,
+    )
+
+    class FakeRunHooks:
+        pass
+
+    class FakeRunner:
+        @staticmethod
+        def run_sync(agent, input, *, context=None, hooks=None,
+                     max_turns=None, run_config=None):
+            tool_context = types.SimpleNamespace(
+                tool_call_id="call_123",
+                tool_name="lookup_record",
+                tool_arguments={"record_id": "R-1"},
+            )
+            tool = types.SimpleNamespace(name="lookup_record")
+
+            asyncio.run(
+                hooks.on_tool_start(
+                    tool_context,
+                    agent,
+                    tool,
+                )
+            )
+
+            asyncio.run(
+                hooks.on_tool_end(
+                    tool_context,
+                    agent,
+                    tool,
+                    {"found": True},
+                )
+            )
+
+            return types.SimpleNamespace(
+                final_output={"answer": "record found"}
+            )
+
+    fake_agents = types.ModuleType("agents")
+    fake_agents.Runner = FakeRunner
+    fake_agents.RunHooks = FakeRunHooks
+    monkeypatch.setitem(sys.modules, "agents", fake_agents)
+
+    adapter = OpenAIAgentsAdapter(max_turns=5)
+    collector = AgentEventCollector()
+
+    result = adapter.run(
+        object(),
+        "Find record R-1",
+        context={"tenant": "tenant-1"},
+        events=collector,
+    )
+
+    assert result == {"answer": "record found"}
+
+    events = collector.snapshot()
+    assert len(events) == 1
+    assert events[0].tool_name == "lookup_record"
+    assert events[0].arguments == {"record_id": "R-1"}
+    assert events[0].call_id == "call_123"
+    assert events[0].output == {"found": True}
+    assert events[0].metadata["source"] == "openai_agents"
+
+
+def test_openai_agents_adapter_forwards_context_and_configuration(
+    monkeypatch,
+):
+    import sys
+    import types
+
+    from agent_integrity import (
+        AgentEventCollector,
+        OpenAIAgentsAdapter,
+    )
+
+    expected_context = {"tenant": "tenant-42"}
+    captured = {}
+
+    class FakeRunHooks:
+        pass
+
+    class FakeRunner:
+        @staticmethod
+        def run_sync(agent, input, **kwargs):
+            captured["agent"] = agent
+            captured["input"] = input
+            captured.update(kwargs)
+
+            return types.SimpleNamespace(final_output="completed")
+
+    fake_agents = types.ModuleType("agents")
+    fake_agents.Runner = FakeRunner
+    fake_agents.RunHooks = FakeRunHooks
+    monkeypatch.setitem(sys.modules, "agents", fake_agents)
+
+    adapter = OpenAIAgentsAdapter(
+        max_turns=7,
+        run_config={"tracing_disabled": True},
+    )
+
+    agent = object()
+    result = adapter.run(
+        agent,
+        "test input",
+        context=expected_context,
+        events=AgentEventCollector(),
+    )
+
+    assert result == "completed"
+    assert captured["agent"] is agent
+    assert captured["input"] == "test input"
+    assert captured["context"] is expected_context
+    assert captured["max_turns"] == 7
+    assert captured["run_config"] == {"tracing_disabled": True}
+
+
+def test_openai_agents_adapter_reports_missing_optional_dependency(
+    monkeypatch,
+):
+    import sys
+
+    from agent_integrity import OpenAIAgentsAdapter
+
+    monkeypatch.setitem(sys.modules, "agents", None)
+
+    with pytest.raises(ConfigurationError, match="optional"):
+        OpenAIAgentsAdapter()
+
+from agent_integrity import OpenAIAgentsAdapter
+
+
+def test_openai_agents_adapter_captures_real_function_tool_call():
+    agents = pytest.importorskip("agents")
+    testing = pytest.importorskip("agents.testing")
+
+    Agent = agents.Agent
+    function_tool = agents.function_tool
+    ScriptedModel = testing.ScriptedModel
+    assistant_message = testing.assistant_message
+    function_call = testing.function_call
+
+    invoked = []
+
+    @function_tool
+    def lookup_account(account_id: str) -> str:
+        invoked.append(account_id)
+        return f"account:{account_id}:active"
+
+    model = ScriptedModel([
+        [
+            function_call(
+                "lookup_account",
+                {"account_id": "A-101"},
+                call_id="call-001",
+            )
+        ],
+        [assistant_message("Account checked successfully.")],
+    ])
+
+    agent = Agent(
+        name="IntegrationTestAgent",
+        instructions="Use lookup_account when asked to check an account.",
+        tools=[lookup_account],
+        model=model,
+    )
+
+    result = AgentAdapterRunner().execute(
+        OpenAIAgentsAdapter(),
+        agent,
+        "Check account A-101.",
+    )
+
+    assert result.success is True
+    assert invoked == ["A-101"]
+    assert len(result.tool_calls) == 1
+
+    event = result.tool_calls[0]
+    assert event.tool_name == "lookup_account"
+    assert event.arguments == {"account_id": "A-101"}
+    assert event.call_id == "call-001"
+    assert event.output == "account:A-101:active"
+
+
+def test_openai_agents_adapter_captures_multiple_tool_calls():
+    agents = pytest.importorskip("agents")
+    testing = pytest.importorskip("agents.testing")
+
+    Agent = agents.Agent
+    function_tool = agents.function_tool
+    ScriptedModel = testing.ScriptedModel
+    assistant_message = testing.assistant_message
+    function_call = testing.function_call
+
+    invoked = []
+
+    @function_tool
+    def lookup_account(account_id: str) -> str:
+        invoked.append(account_id)
+        return f"account:{account_id}:active"
+
+    model = ScriptedModel([
+        [
+            function_call(
+                "lookup_account",
+                {"account_id": "A-101"},
+                call_id="call-101",
+            ),
+            function_call(
+                "lookup_account",
+                {"account_id": "A-202"},
+                call_id="call-202",
+            ),
+        ],
+        [assistant_message("Both accounts checked.")],
+    ])
+
+    agent = Agent(
+        name="MultiToolIntegrationTestAgent",
+        instructions="Use lookup_account for every requested account.",
+        tools=[lookup_account],
+        model=model,
+    )
+
+    result = AgentAdapterRunner().execute(
+        OpenAIAgentsAdapter(),
+        agent,
+        "Check accounts A-101 and A-202.",
+    )
+
+    assert result.success is True
+    assert set(invoked) == {"A-101", "A-202"}
+    assert len(result.tool_calls) == 2
+
+    events = {
+        event.call_id: event
+        for event in result.tool_calls
+    }
+
+    assert set(events) == {"call-101", "call-202"}
+    assert events["call-101"].arguments == {"account_id": "A-101"}
+    assert events["call-202"].arguments == {"account_id": "A-202"}
+    assert events["call-101"].output == "account:A-101:active"
+    assert events["call-202"].output == "account:A-202:active"
+
+def test_openai_agents_adapter_captures_default_tool_failure():
+    from agents import Agent, function_tool
+    from agents.testing import ScriptedModel, function_call, assistant_message
+    from agent_integrity import AgentAdapterRunner, OpenAIAgentsAdapter
+
+    @function_tool
+    def failing_tool(account_id: str) -> str:
+        raise RuntimeError("Simulated account service failure")
+
+    model = ScriptedModel([
+        [function_call(
+            "failing_tool",
+            {"account_id": "A-101"},
+            call_id="failure-101",
+        )],
+        [assistant_message("The tool failed.")],
+    ])
+
+    agent = Agent(
+        name="FailureIntegrationTestAgent",
+        instructions="Call failing_tool once.",
+        tools=[failing_tool],
+        model=model,
+    )
+
+    result = AgentAdapterRunner().execute(
+        OpenAIAgentsAdapter(),
+        agent,
+        "Check account A-101.",
+    )
+
+    assert result.success is True
+    assert len(result.tool_calls) == 1
+
+    event = result.tool_calls[0]
+    assert event.call_id == "failure-101"
+    assert event.tool_name == "failing_tool"
+    assert event.arguments == {"account_id": "A-101"}
+    assert event.output is None
+    assert event.error is not None
+    assert "execution failure" in event.error
+    assert event.metadata["failure_handler"] == "openai_agents_default"
+
