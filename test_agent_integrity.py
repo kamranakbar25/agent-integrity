@@ -904,3 +904,141 @@ def test_tool_concurrency_limiter_rejects_invalid_limit():
             interceptor,
             max_concurrent_by_tool={"add": 0},
         )
+
+
+# ============================================================
+# Critical integrity regression tests
+# ============================================================
+
+def test_idempotency_serialization_failure_is_uncertain():
+    store = IdempotencyStore()
+    calls = {"count": 0}
+
+    def operation():
+        calls["count"] += 1
+        return object()
+
+    with pytest.raises(IdempotencyUncertain):
+        store.execute_once(
+            "serialization-after-side-effect",
+            {"action": "charge"},
+            operation,
+        )
+
+    with pytest.raises(IdempotencyUncertain):
+        store.execute_once(
+            "serialization-after-side-effect",
+            {"action": "charge"},
+            operation,
+        )
+
+    assert calls["count"] == 1
+
+
+def test_chaos_max_triggers_is_atomic_under_concurrency():
+    engine = ChaosEngine(enabled=True)
+
+    engine.add_rule(
+        ChaosFaultRule(
+            rule_id="single-trigger",
+            name="Only one trigger",
+            fault_type="exception",
+            probability=1.0,
+            max_triggers=1,
+        )
+    )
+
+    results = []
+    result_lock = threading.Lock()
+
+    def evaluate(index):
+        result = engine.evaluate(
+            tool_name="charge",
+            call_id=f"parallel-{index}",
+            phase="before",
+        )
+
+        with result_lock:
+            results.append(result.triggered)
+
+    threads = [
+        threading.Thread(target=evaluate, args=(index,))
+        for index in range(30)
+    ]
+
+    for thread in threads:
+        thread.start()
+
+    for thread in threads:
+        thread.join()
+
+    assert sum(results) == 1
+
+
+def test_timeout_executor_preserves_original_exception():
+    class UncertainExecutionError(RuntimeError):
+        execution_may_have_committed = True
+        retryable = False
+        failure_phase = "post_execution"
+
+    error = UncertainExecutionError("commit outcome unknown")
+    executor = FakeExecutor(error=error)
+
+    timeout_executor = ExecutionTimeoutExecutor(
+        executor,
+        timeout_seconds=1,
+    )
+
+    with pytest.raises(UncertainExecutionError) as captured:
+        timeout_executor.execute(make_request())
+
+    assert captured.value.execution_may_have_committed is True
+    assert captured.value.retryable is False
+    assert captured.value.failure_phase == "post_execution"
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"max_attempts": True},
+        {"max_attempts": 1.5},
+        {"initial_delay_seconds": float("nan")},
+        {"initial_delay_seconds": float("inf")},
+        {"backoff_multiplier": float("nan")},
+        {"max_delay_seconds": float("inf")},
+        {"jitter_ratio": float("nan")},
+        {"jitter_ratio": 1.1},
+        {"retry_uncertain_operations": 1},
+    ],
+)
+def test_retry_policy_rejects_invalid_configuration(kwargs):
+    with pytest.raises(ConfigurationError):
+        RetryPolicy(**kwargs)
+
+
+def test_retry_policy_rejects_non_integer_attempt():
+    policy = RetryPolicy()
+
+    with pytest.raises(ValidationError):
+        policy.delay_for_attempt(1.5)
+
+
+def test_deadline_rejects_invalid_timeout():
+    from agent_integrity import Deadline
+
+    for value in (
+        True,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+    ):
+        with pytest.raises((TypeError, ValueError)):
+            Deadline(value)
+
+
+def test_engine_config_rejects_boolean_integer_limit():
+    from agent_integrity import EngineConfig
+
+    with pytest.raises(ValueError):
+        EngineConfig(max_tool_calls=True)
+

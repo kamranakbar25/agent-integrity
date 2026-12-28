@@ -109,9 +109,31 @@ class EngineConfig:
         for name in positive_fields:
             value = getattr(self, name)
 
-            if not isinstance(value, int) or value <= 0:
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or value <= 0
+            ):
                 raise ValueError(
                     f"{name} must be a positive integer"
+                )
+
+        boolean_fields = (
+            "strict_json",
+            "reject_non_finite_numbers",
+            "capture_tool_arguments",
+            "capture_tool_outputs",
+            "capture_timestamps",
+            "fail_closed_on_policy_error",
+            "isolate_plugin_errors",
+            "enable_evidence",
+            "enable_execution_history",
+        )
+
+        for name in boolean_fields:
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(
+                    f"{name} must be a boolean"
                 )
 
 
@@ -863,8 +885,14 @@ class Deadline:
 
     def __init__(self, timeout_seconds: float | None = None):
         if timeout_seconds is not None:
-            if not isinstance(timeout_seconds, (int, float)):
-                raise TypeError("timeout must be numeric")
+            if (
+                isinstance(timeout_seconds, bool)
+                or not isinstance(timeout_seconds, (int, float))
+                or not math.isfinite(timeout_seconds)
+            ):
+                raise TypeError(
+                    "timeout must be a finite numeric value"
+                )
 
             if timeout_seconds <= 0:
                 raise ValueError("timeout must be positive")
@@ -3023,9 +3051,32 @@ class ToolInterceptor:
         with self._lock:
             middleware = list(self._middleware)
 
-        for hook in middleware:
+        # Transforming middleware runs before policy middleware.
+        # Policy must inspect the final transformed arguments.
+        policy_hooks = [
+            hook for hook in middleware
+            if isinstance(hook, PolicyMiddleware)
+        ]
+
+        other_hooks = [
+            hook for hook in middleware
+            if not isinstance(hook, PolicyMiddleware)
+        ]
+
+        ordered_hooks = other_hooks + policy_hooks
+
+        for hook in ordered_hooks:
+            current_request = ToolCallRequest(
+                tool_name=request.tool_name,
+                arguments=safe_copy(current_arguments),
+                call_id=request.call_id,
+                agent_id=request.agent_id,
+                run_id=request.run_id,
+                metadata=request.metadata,
+            )
+
             modified = hook.before_call(
-                request,
+                current_request,
                 definition,
             )
 
@@ -3768,8 +3819,20 @@ class PolicyEngine:
 
         if rule.roles:
             principal_roles = principal.get("roles", [])
+
             if isinstance(principal_roles, str):
                 principal_roles = [principal_roles]
+
+            if (
+                not isinstance(principal_roles, (list, tuple, set))
+                or any(
+                    not isinstance(role, str)
+                    for role in principal_roles
+                )
+            ):
+                raise ValidationError(
+                    "Principal roles must contain only strings"
+                )
 
             if not set(rule.roles).intersection(principal_roles):
                 return False
@@ -4344,9 +4407,13 @@ class AssertionEngine:
                 "state": state,
                 "tool_calls": [],
                 "context": execution.snapshot(),
-                "metadata": execution.metadata.to_dict()
-                if hasattr(execution.metadata, "to_dict")
-                else {},
+                "metadata": (
+                    execution.metadata.snapshot()
+                    if callable(
+                        getattr(execution.metadata, "snapshot", None)
+                    )
+                    else {}
+                ),
             }
 
         if not isinstance(execution, Mapping):
@@ -4824,6 +4891,22 @@ class ChaosEngine:
                     "Chaos event capacity reached"
                 )
 
+            current_count = self._trigger_counts.get(
+                rule.rule_id,
+                0,
+            )
+
+            if (
+                rule.max_triggers is not None
+                and current_count >= rule.max_triggers
+            ):
+                return None
+
+            trigger_number = current_count + 1
+
+            event_details = dict(details or {})
+            event_details["trigger_number"] = trigger_number
+
             event = ChaosEvent(
                 event_id=new_id("chaos"),
                 rule_id=rule.rule_id,
@@ -4832,11 +4915,11 @@ class ChaosEngine:
                 call_id=call_id,
                 phase=phase,
                 occurred_at=utc_timestamp(),
-                details=dict(details or {}),
+                details=event_details,
             )
 
             self._events.append(event)
-            self._trigger_counts[rule.rule_id] += 1
+            self._trigger_counts[rule.rule_id] = trigger_number
 
             return event
 
@@ -4883,17 +4966,6 @@ class ChaosEngine:
             if phase != expected_phase:
                 continue
 
-            with self._lock:
-                count = self._trigger_counts.get(
-                    rule.rule_id, 0
-                )
-
-                if (
-                    rule.max_triggers is not None
-                    and count >= rule.max_triggers
-                ):
-                    continue
-
             if not self._probability_matches(rule, call_id):
                 continue
 
@@ -4902,16 +4974,19 @@ class ChaosEngine:
                 self.max_delay_seconds,
             )
 
-            self._record_event(
+            event = self._record_event(
                 rule,
                 tool_name,
                 call_id,
                 phase,
                 {
                     "configured_probability": rule.probability,
-                    "trigger_number": count + 1,
                 },
             )
+
+            # Another concurrent call may have reserved the final slot.
+            if event is None:
+                continue
 
             return ChaosDecision(
                 triggered=True,
@@ -5080,20 +5155,42 @@ class RetryPolicy:
     retry_uncertain_operations: bool = False
 
     def __post_init__(self):
-        if self.max_attempts < 1:
-            raise ConfigurationError("max_attempts must be >= 1")
+        if (
+            isinstance(self.max_attempts, bool)
+            or not isinstance(self.max_attempts, int)
+            or self.max_attempts < 1
+        ):
+            raise ConfigurationError(
+                "max_attempts must be a positive integer"
+            )
 
-        if self.initial_delay_seconds < 0:
-            raise ConfigurationError("initial delay cannot be negative")
+        numeric_fields = (
+            ("initial_delay_seconds", self.initial_delay_seconds, 0),
+            ("backoff_multiplier", self.backoff_multiplier, 1),
+            ("max_delay_seconds", self.max_delay_seconds, 0),
+            ("jitter_ratio", self.jitter_ratio, 0),
+        )
 
-        if self.backoff_multiplier < 1:
-            raise ConfigurationError("backoff multiplier must be >= 1")
+        for name, value, minimum in numeric_fields:
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value < minimum
+            ):
+                raise ConfigurationError(
+                    f"{name} must be a finite number >= {minimum}"
+                )
 
-        if self.max_delay_seconds < 0:
-            raise ConfigurationError("maximum delay cannot be negative")
+        if self.jitter_ratio > 1:
+            raise ConfigurationError(
+                "jitter_ratio must be between 0 and 1"
+            )
 
-        if not 0 <= self.jitter_ratio <= 1:
-            raise ConfigurationError("jitter_ratio must be between 0 and 1")
+        if not isinstance(self.retry_uncertain_operations, bool):
+            raise ConfigurationError(
+                "retry_uncertain_operations must be a boolean"
+            )
 
         if not isinstance(self.retry_on, tuple):
             raise ConfigurationError("retry_on must be a tuple")
@@ -5110,8 +5207,14 @@ class RetryPolicy:
                 )
 
     def delay_for_attempt(self, failed_attempt: int, rng=None):
-        if failed_attempt < 1:
-            raise ValidationError("failed_attempt must be >= 1")
+        if (
+            isinstance(failed_attempt, bool)
+            or not isinstance(failed_attempt, int)
+            or failed_attempt < 1
+        ):
+            raise ValidationError(
+                "failed_attempt must be a positive integer"
+            )
 
         delay = self.initial_delay_seconds * (
             self.backoff_multiplier ** (failed_attempt - 1)
@@ -5486,8 +5589,14 @@ class IdempotencyStore:
     """
 
     def __init__(self, max_records: int = 100000):
-        if max_records < 1:
-            raise ConfigurationError("max_records must be positive")
+        if (
+            isinstance(max_records, bool)
+            or not isinstance(max_records, int)
+            or max_records < 1
+        ):
+            raise ConfigurationError(
+                "max_records must be a positive integer"
+            )
 
         self.max_records = max_records
         self._records: dict[str, dict[str, Any]] = {}
@@ -5529,8 +5638,15 @@ class IdempotencyStore:
         require_non_empty_string(key, "idempotency key")
         require_callable(operation, "operation")
 
-        if wait_timeout < 0:
-            raise ValidationError("wait_timeout cannot be negative")
+        if (
+            isinstance(wait_timeout, bool)
+            or not isinstance(wait_timeout, (int, float))
+            or not math.isfinite(wait_timeout)
+            or wait_timeout < 0
+        ):
+            raise ValidationError(
+                "wait_timeout must be a finite non-negative number"
+            )
 
         fingerprint = self._fingerprint(arguments)
         deadline = monotonic_timestamp() + wait_timeout
@@ -5601,8 +5717,11 @@ class IdempotencyStore:
                     }
                     break
 
+        operation_returned = False
+
         try:
             output = operation()
+            operation_returned = True
 
             # Validate JSON compatibility before committing.
             # Both operations happen before changing the record.
@@ -5639,7 +5758,13 @@ class IdempotencyStore:
 
         
         except BaseException as error:
-            uncertain = self._may_have_committed(error)
+            # The operation returned successfully. If serialization,
+            # fingerprinting or result preparation now fails, the
+            # external side effect may already have committed.
+            uncertain = (
+                operation_returned
+                or self._may_have_committed(error)
+            )
 
             with self._condition:
                 record = self._records[key]
@@ -6487,6 +6612,7 @@ class ExecutionTimeoutExecutor:
             "late_outcome_recorded": False,
             "result": None,
             "error": None,
+            "exception": None,
             "started_at": started_at,
             "finished_at": None,
             "timed_out": False,
@@ -6516,6 +6642,7 @@ class ExecutionTimeoutExecutor:
 
             except BaseException as exc:
                 with self._guard:
+                    worker_state["exception"] = exc
                     worker_state["error"] = (
                         f"{type(exc).__name__}: {exc}"
                     )
@@ -6561,9 +6688,15 @@ class ExecutionTimeoutExecutor:
             with self._guard:
                 result = worker_state["result"]
                 error = worker_state["error"]
+                original_exception = worker_state["exception"]
                 status = worker_state["status"]
 
             if status == "failed":
+                if original_exception is not None:
+                    raise original_exception.with_traceback(
+                        original_exception.__traceback__
+                    )
+
                 raise ExecutionError(
                     f"Background execution failed: {error}"
                 )
