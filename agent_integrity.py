@@ -9039,6 +9039,272 @@ class OpenAIAgentsAdapter(AgentAdapter):
 
 
 
+class LangGraphAdapter(AgentAdapter):
+    """Adapter for compiled LangGraph workflows."""
+
+    def __init__(self, version=None, *, invoke_config=None):
+        try:
+            import langgraph
+            from langchain_core.callbacks import BaseCallbackHandler
+        except ImportError as exc:
+            raise ConfigurationError(
+                "LangGraph is optional. Install it with "
+                "'pip install -e .[langgraph]'."
+            ) from exc
+
+        if invoke_config is not None and not isinstance(
+            invoke_config, Mapping
+        ):
+            raise ConfigurationError(
+                "invoke_config must be a mapping or None"
+            )
+
+        super().__init__(
+            framework="langgraph",
+            version=version or getattr(langgraph, "__version__", None),
+        )
+
+        self._callback_base = BaseCallbackHandler
+        self.invoke_config = dict(invoke_config or {})
+
+    def run(self, agent, input, *, context=None, events):
+        adapter = self
+
+        class IntegrityCallbackHandler(adapter._callback_base):
+            def __init__(self):
+                self._pending = {}
+                self._lock = threading.RLock()
+
+                # Capacity failures must stop execution before tool effects.
+                self.raise_error = True
+                self.run_inline = True
+
+            @staticmethod
+            def _arguments(inputs, input_str):
+                if isinstance(inputs, Mapping):
+                    return normalize_json(dict(inputs))
+
+                if isinstance(input_str, str):
+                    try:
+                        parsed = json.loads(input_str)
+                    except (TypeError, ValueError):
+                        parsed = input_str
+
+                    if isinstance(parsed, Mapping):
+                        return normalize_json(dict(parsed))
+
+                    return normalize_json({"input": parsed})
+
+                return {}
+
+            def on_tool_start(
+                self,
+                serialized,
+                input_str,
+                *,
+                run_id,
+                parent_run_id=None,
+                tags=None,
+                metadata=None,
+                inputs=None,
+                **kwargs,
+            ):
+                tool_name = (
+                    serialized.get("name")
+                    if isinstance(serialized, Mapping)
+                    else None
+                )
+
+                if not isinstance(tool_name, str) or not tool_name:
+                    tool_name = "langchain_tool"
+
+                validate_identifier(tool_name, "tool_name")
+
+                normalized_arguments = self._arguments(
+                    inputs,
+                    input_str,
+                )
+
+                run_key = str(run_id)
+                native_tool_call_id = (
+                    (metadata or {}).get("tool_call_id")
+                    or kwargs.get("tool_call_id")
+                )
+
+                event_metadata = {
+                    "source": "langgraph",
+                    "observation": "tool_start_callback",
+                    "run_id": run_key,
+                }
+
+                if parent_run_id is not None:
+                    event_metadata["parent_run_id"] = str(
+                        parent_run_id
+                    )
+
+                if native_tool_call_id is not None:
+                    event_metadata["tool_call_id"] = str(
+                        native_tool_call_id
+                    )
+
+                if tags:
+                    event_metadata["tags"] = list(tags)
+
+                events.reserve_slot()
+
+                try:
+                    with self._lock:
+                        if run_key in self._pending:
+                            raise ConfigurationError(
+                                "Duplicate LangGraph tool run ID"
+                            )
+
+                        self._pending[run_key] = {
+                            "tool_name": tool_name,
+                            "arguments": normalized_arguments,
+                            "call_id": run_key,
+                            "started_at": utc_timestamp(),
+                            "metadata": event_metadata,
+                        }
+                except Exception:
+                    events.release_slot()
+                    raise
+
+            def _finish(self, run_id, *, output=None, error=None):
+                run_key = str(run_id)
+
+                with self._lock:
+                    pending = self._pending.pop(run_key, None)
+
+                if pending is None:
+                    return
+
+                event_metadata = dict(pending["metadata"])
+                normalized_output = None
+                error_text = None
+
+                if error is not None:
+                    error_text = (
+                        f"{type(error).__name__}: {error}"
+                    )
+                    event_metadata["observation"] = (
+                        "tool_error_callback"
+                    )
+                else:
+                    event_metadata["observation"] = (
+                        "tool_end_callback"
+                    )
+
+                    try:
+                        normalized_output = normalize_json(output)
+                    except Exception:
+                        event_metadata["output_capture_error"] = (
+                            type(output).__name__
+                        )
+
+                try:
+                    events.record_tool_call(
+                        pending["tool_name"],
+                        pending["arguments"],
+                        call_id=pending["call_id"],
+                        output=normalized_output,
+                        error=error_text,
+                        started_at=pending["started_at"],
+                        finished_at=utc_timestamp(),
+                        metadata=event_metadata,
+                        _reserved=True,
+                    )
+                except Exception:
+                    events.release_slot()
+                    raise
+
+            def on_tool_end(
+                self,
+                output,
+                *,
+                run_id,
+                parent_run_id=None,
+                **kwargs,
+            ):
+                self._finish(run_id, output=output)
+
+            def on_tool_error(
+                self,
+                error,
+                *,
+                run_id,
+                parent_run_id=None,
+                **kwargs,
+            ):
+                self._finish(run_id, error=error)
+
+            def close_pending(self):
+                with self._lock:
+                    pending_items = list(self._pending.items())
+                    self._pending.clear()
+
+                for _, pending in pending_items:
+                    metadata = dict(pending["metadata"])
+                    metadata["observation"] = (
+                        "missing_terminal_callback"
+                    )
+
+                    try:
+                        events.record_tool_call(
+                            pending["tool_name"],
+                            pending["arguments"],
+                            call_id=pending["call_id"],
+                            error=(
+                                "Tool execution ended without a "
+                                "terminal callback."
+                            ),
+                            started_at=pending["started_at"],
+                            finished_at=utc_timestamp(),
+                            metadata=metadata,
+                            _reserved=True,
+                        )
+                    except Exception:
+                        events.release_slot()
+                        raise
+
+        if not callable(getattr(agent, "invoke", None)):
+            raise ConfigurationError(
+                "LangGraphAdapter requires a compiled graph "
+                "with an invoke() method"
+            )
+
+        handler = IntegrityCallbackHandler()
+        config = dict(self.invoke_config)
+
+        existing_callbacks = config.get("callbacks")
+
+        if existing_callbacks is None:
+            callbacks = []
+        elif isinstance(existing_callbacks, (list, tuple)):
+            callbacks = list(existing_callbacks)
+        else:
+            raise ConfigurationError(
+                "invoke_config callbacks must be a list or tuple"
+            )
+
+        callbacks.append(handler)
+        config["callbacks"] = callbacks
+
+        try:
+            if context is not None:
+                return agent.invoke(
+                    input,
+                    config=config,
+                    context=context,
+                )
+
+            return agent.invoke(input, config=config)
+
+        finally:
+            handler.close_pending()
+
+
+
 class CallableAgentAdapter(AgentAdapter):
     """Adapter for a normal Python callable: agent(input) -> output."""
 
@@ -9189,4 +9455,3 @@ class AgentAdapterRunner:
             started_at=started_at,
             finished_at=finished_at,
         )
-

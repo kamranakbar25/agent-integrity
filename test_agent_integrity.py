@@ -1994,3 +1994,266 @@ def test_openai_agents_adapter_captures_default_tool_failure():
     assert "execution failure" in event.error
     assert event.metadata["failure_handler"] == "openai_agents_default"
 
+
+
+def test_langgraph_adapter_captures_tool_call():
+    pytest.importorskip("langgraph")
+    pytest.importorskip("langchain_core")
+
+    from typing import TypedDict
+    from langchain_core.tools import tool
+    from langgraph.graph import StateGraph, START, END
+    from agent_integrity import AgentAdapterRunner, LangGraphAdapter
+
+    class State(TypedDict):
+        account_id: str
+        result: str
+
+    @tool
+    def lookup_account(account_id: str) -> str:
+        """Look up an account by ID."""
+        return f"account:{account_id}:active"
+
+    def execute_tool(state: State, config):
+        result = lookup_account.invoke(
+            {"account_id": state["account_id"]},
+            config=config,
+        )
+        return {"result": result}
+
+    builder = StateGraph(State)
+    builder.add_node("execute_tool", execute_tool)
+    builder.add_edge(START, "execute_tool")
+    builder.add_edge("execute_tool", END)
+    graph = builder.compile()
+
+    result = AgentAdapterRunner().execute(
+        LangGraphAdapter(),
+        graph,
+        {"account_id": "A-101"},
+    )
+
+    assert result.success is True
+    assert result.output["result"] == "account:A-101:active"
+    assert len(result.tool_calls) == 1
+
+    event = result.tool_calls[0]
+    assert event.tool_name == "lookup_account"
+    assert event.arguments == {"account_id": "A-101"}
+    assert event.output == "account:A-101:active"
+    assert event.error is None
+    assert event.metadata["source"] == "langgraph"
+
+
+def test_langgraph_adapter_captures_tool_failure():
+    pytest.importorskip("langgraph")
+    pytest.importorskip("langchain_core")
+
+    from typing import TypedDict
+    from langchain_core.tools import tool
+    from langgraph.graph import StateGraph, START, END
+    from agent_integrity import AgentAdapterRunner, LangGraphAdapter
+
+    class State(TypedDict):
+        account_id: str
+
+    @tool
+    def failing_lookup(account_id: str) -> str:
+        """Simulate a failed account lookup."""
+        raise RuntimeError("Simulated account lookup failure")
+
+    def execute_tool(state: State, config):
+        failing_lookup.invoke(
+            {"account_id": state["account_id"]},
+            config=config,
+        )
+        return {}
+
+    builder = StateGraph(State)
+    builder.add_node("execute_tool", execute_tool)
+    builder.add_edge(START, "execute_tool")
+    builder.add_edge("execute_tool", END)
+    graph = builder.compile()
+
+    result = AgentAdapterRunner().execute(
+        LangGraphAdapter(),
+        graph,
+        {"account_id": "A-202"},
+    )
+
+    assert result.success is False
+    assert len(result.tool_calls) == 1
+
+    event = result.tool_calls[0]
+    assert event.tool_name == "failing_lookup"
+    assert event.arguments == {"account_id": "A-202"}
+    assert event.output is None
+    assert event.error is not None
+    assert "Simulated account lookup failure" in event.error
+    assert event.metadata["observation"] == "tool_error_callback"
+
+
+
+def test_langgraph_adapter_preserves_existing_callbacks():
+    pytest.importorskip("langgraph")
+    pytest.importorskip("langchain_core")
+
+    from typing import TypedDict
+    from langchain_core.tools import tool
+    from langchain_core.callbacks import BaseCallbackHandler
+    from langgraph.graph import StateGraph, START, END
+    from agent_integrity import AgentAdapterRunner, LangGraphAdapter
+
+    class State(TypedDict):
+        account_id: str
+        result: str
+
+    class ExistingCallback(BaseCallbackHandler):
+        def __init__(self):
+            self.started = []
+            self.ended = []
+
+        def on_tool_start(self, serialized, input_str, **kwargs):
+            self.started.append(serialized.get("name"))
+
+        def on_tool_end(self, output, **kwargs):
+            self.ended.append(output)
+
+    @tool
+    def lookup_account(account_id: str) -> str:
+        """Look up an account by ID."""
+        return f"account:{account_id}:active"
+
+    def execute_tool(state: State, config):
+        result = lookup_account.invoke(
+            {"account_id": state["account_id"]},
+            config=config,
+        )
+        return {"result": result}
+
+    builder = StateGraph(State)
+    builder.add_node("execute_tool", execute_tool)
+    builder.add_edge(START, "execute_tool")
+    builder.add_edge("execute_tool", END)
+    graph = builder.compile()
+
+    observer = ExistingCallback()
+
+    adapter = LangGraphAdapter(
+        invoke_config={"callbacks": [observer]}
+    )
+
+    result = AgentAdapterRunner().execute(
+        adapter,
+        graph,
+        {"account_id": "A-303"},
+    )
+
+    assert result.success is True
+    assert len(result.tool_calls) == 1
+    assert observer.started == ["lookup_account"]
+    assert observer.ended == ["account:A-303:active"]
+
+
+def test_langgraph_adapter_records_concurrent_tool_calls():
+    pytest.importorskip("langgraph")
+    pytest.importorskip("langchain_core")
+
+    from typing import TypedDict
+    from concurrent.futures import ThreadPoolExecutor
+    from langchain_core.tools import tool
+    from langgraph.graph import StateGraph, START, END
+    from agent_integrity import AgentAdapterRunner, LangGraphAdapter
+
+    class State(TypedDict):
+        account_ids: list[str]
+        results: list[str]
+
+    @tool
+    def lookup_account(account_id: str) -> str:
+        """Look up an account by ID."""
+        return f"account:{account_id}:active"
+
+    def execute_tools(state: State, config):
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(
+                executor.map(
+                    lambda account_id: lookup_account.invoke(
+                        {"account_id": account_id},
+                        config=config,
+                    ),
+                    state["account_ids"],
+                )
+            )
+
+        return {"results": results}
+
+    builder = StateGraph(State)
+    builder.add_node("execute_tools", execute_tools)
+    builder.add_edge(START, "execute_tools")
+    builder.add_edge("execute_tools", END)
+    graph = builder.compile()
+
+    result = AgentAdapterRunner().execute(
+        LangGraphAdapter(),
+        graph,
+        {"account_ids": ["A-401", "A-402"]},
+    )
+
+    assert result.success is True
+    assert len(result.tool_calls) == 2
+
+    events = {
+        event.arguments["account_id"]: event
+        for event in result.tool_calls
+    }
+
+    assert set(events) == {"A-401", "A-402"}
+
+    for account_id, event in events.items():
+        assert event.tool_name == "lookup_account"
+        assert event.output == f"account:{account_id}:active"
+        assert event.error is None
+        assert event.finished_at is not None
+
+
+
+def test_langgraph_adapter_closes_pending_tool_calls_on_failure():
+    pytest.importorskip("langgraph")
+    pytest.importorskip("langchain_core")
+
+    from agent_integrity import AgentAdapterRunner, LangGraphAdapter
+
+    class InterruptedGraph:
+        def invoke(self, input, config):
+            handlers = config["callbacks"]
+            integrity_handler = handlers[-1]
+
+            integrity_handler.on_tool_start(
+                {"name": "transfer_funds"},
+                '{"amount": 500}',
+                run_id="pending-run-501",
+                inputs={"amount": 500},
+            )
+
+            raise RuntimeError("Simulated graph interruption")
+
+    result = AgentAdapterRunner().execute(
+        LangGraphAdapter(),
+        InterruptedGraph(),
+        {"task": "transfer"},
+    )
+
+    assert result.success is False
+    assert "Simulated graph interruption" in result.error
+    assert len(result.tool_calls) == 1
+
+    event = result.tool_calls[0]
+    assert event.tool_name == "transfer_funds"
+    assert event.arguments == {"amount": 500}
+    assert event.output is None
+    assert event.error is not None
+    assert "without a terminal callback" in event.error
+    assert event.metadata["observation"] == "missing_terminal_callback"
+    assert event.finished_at is not None
+
