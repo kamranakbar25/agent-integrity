@@ -16,6 +16,7 @@ from agent_integrity import (
     ConcurrentStressRunner,
     ExecutionContext,
     ExecutionError,
+    ExecutionLimitExceeded,
     ExecutionTimeoutExecutor,
     IdempotencyConflict,
     IdempotencyStore,
@@ -1041,4 +1042,360 @@ def test_engine_config_rejects_boolean_integer_limit():
 
     with pytest.raises(ValueError):
         EngineConfig(max_tool_calls=True)
+
+
+
+# ============================================================
+# Additional resource, concurrency and validation regressions
+# ============================================================
+
+def test_resource_tracker_does_not_increment_over_limit():
+    from agent_integrity import (
+        ResourceLimits,
+        ResourceTracker,
+        ExecutionLimitExceeded,
+    )
+
+    tracker = ResourceTracker(
+        ResourceLimits(
+            max_tool_calls=1,
+            max_events=1,
+        )
+    )
+
+    assert tracker.record_tool_call() == 1
+
+    with pytest.raises(ExecutionLimitExceeded):
+        tracker.record_tool_call()
+
+    assert tracker.tool_calls == 1
+
+    assert tracker.record_event() == 1
+
+    with pytest.raises(ExecutionLimitExceeded):
+        tracker.record_event()
+
+    assert tracker.event_count == 1
+
+
+def test_resource_limits_reject_boolean_integer_values():
+    from agent_integrity import ResourceLimits
+
+    for field in (
+        "max_tool_calls",
+        "max_execution_depth",
+        "max_events",
+        "max_state_bytes",
+    ):
+        with pytest.raises(ValueError):
+            ResourceLimits(**{field: True})
+
+
+def test_tool_interceptor_rejects_boolean_max_calls():
+    from agent_integrity import ToolInterceptor, ToolRegistry
+
+    with pytest.raises(Exception):
+        ToolInterceptor(ToolRegistry(), max_calls=True)
+
+
+def test_tool_interceptor_does_not_increment_over_limit():
+    from agent_integrity import (
+        ToolInterceptor,
+        ToolRegistry,
+        ExecutionLimitExceeded,
+    )
+
+    registry = ToolRegistry()
+    registry.register(
+        name="simple",
+        handler=lambda: {"ok": True},
+        input_schema={"type": "object"},
+    )
+
+    interceptor = ToolInterceptor(registry, max_calls=1)
+
+    first = interceptor.execute(make_request("simple", {}))
+    assert first.success is True
+
+    second = interceptor.execute(make_request("simple", {}))
+    assert second.success is False
+
+    assert interceptor.snapshot()["total_calls"] == 1
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"probability": float("nan")},
+        {"probability": float("inf")},
+        {"probability": True},
+        {"delay_seconds": float("nan")},
+        {"delay_seconds": float("inf")},
+        {"max_triggers": True},
+        {"enabled": 1},
+        {"exception_message": 123},
+    ],
+)
+def test_chaos_rule_rejects_invalid_values(kwargs):
+    from agent_integrity import ChaosFaultRule
+
+    base = {
+        "rule_id": "validation-rule",
+        "name": "Validation rule",
+        "fault_type": "exception",
+    }
+    base.update(kwargs)
+
+    with pytest.raises(Exception):
+        ChaosFaultRule(**base)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"max_delay_seconds": float("nan")},
+        {"max_delay_seconds": float("inf")},
+        {"max_delay_seconds": True},
+        {"max_events": True},
+        {"max_events": 1.5},
+        {"enabled": 1},
+    ],
+)
+def test_chaos_engine_rejects_invalid_configuration(kwargs):
+    from agent_integrity import ChaosEngine
+
+    with pytest.raises(Exception):
+        ChaosEngine(**kwargs)
+
+
+def test_resource_lock_manager_rejects_unhashable_resource_key():
+    from agent_integrity import ResourceLockManager
+
+    manager = ResourceLockManager()
+
+    with pytest.raises(Exception):
+        manager.run_with_locks(
+            resource_keys=[["unhashable"]],
+            operation=lambda: True,
+        )
+
+
+def test_concurrent_runner_tracks_all_configured_resource_fields():
+    from agent_integrity import ConcurrentExecutionRunner
+
+    class DummyExecutor:
+        def execute(self, **kwargs):
+            return {"success": True}
+
+    runner = ConcurrentExecutionRunner(
+        DummyExecutor(),
+        resource_key_fields=(
+            "tenant_ref",
+            "workspace_ref",
+        ),
+    )
+
+    request = make_request(
+        arguments={
+            "tenant_ref": "tenant-1",
+            "workspace_ref": "workspace-1",
+        }
+    )
+
+    identities = runner._resource_identity(
+        request,
+        runner.resource_key_fields,
+    )
+
+    assert len(identities) == 2
+    assert {item[0] for item in identities} == {
+        "tenant_ref",
+        "workspace_ref",
+    }
+
+
+def test_timeout_executor_rejects_excess_active_workers():
+    from agent_integrity import (
+        ExecutionTimeoutExecutor,
+        ExecutionLimitExceeded,
+    )
+
+    started = threading.Event()
+    release = threading.Event()
+
+    class BlockingExecutor:
+        def execute(self, request):
+            started.set()
+            release.wait(timeout=2)
+            return {"success": True}
+
+    executor = ExecutionTimeoutExecutor(
+        BlockingExecutor(),
+        timeout_seconds=0.05,
+        max_workers=1,
+        max_history=10,
+    )
+
+    try:
+        first = executor.execute(make_request())
+        assert first.timed_out is True
+        assert started.is_set()
+
+        with pytest.raises(ExecutionLimitExceeded):
+            executor.execute(make_request())
+
+    finally:
+        release.set()
+        time.sleep(0.1)
+
+
+def test_timeout_executor_rejects_invalid_capacity():
+    from agent_integrity import ExecutionTimeoutExecutor
+
+    class DummyExecutor:
+        def execute(self, request):
+            return {"success": True}
+
+    for field, value in (
+        ("max_workers", True),
+        ("max_workers", 0),
+        ("max_history", True),
+        ("max_history", 0),
+    ):
+        with pytest.raises(Exception):
+            ExecutionTimeoutExecutor(
+                DummyExecutor(),
+                timeout_seconds=1,
+                **{field: value},
+            )
+
+
+
+# PHASE 2: ADAPTER FOUNDATION TESTS
+
+# PHASE 2: ADAPTER FOUNDATION TESTS
+
+from agent_integrity import (
+    AgentAdapter,
+    AgentAdapterRegistry,
+    AgentAdapterRunner,
+    AgentEventCollector,
+    CallableAgentAdapter,
+)
+
+
+def test_adapter_registry_registers_and_resolves_adapter():
+    registry = AgentAdapterRegistry()
+    adapter = CallableAgentAdapter("custom")
+
+    registry.register(adapter)
+
+    assert registry.get("custom") is adapter
+    assert registry.names() == ("custom",)
+    assert registry.count() == 1
+
+
+def test_adapter_registry_rejects_duplicate_framework():
+    registry = AgentAdapterRegistry()
+    registry.register(CallableAgentAdapter("custom"))
+
+    with pytest.raises(ConfigurationError):
+        registry.register(CallableAgentAdapter("custom"))
+
+
+def test_adapter_registry_rejects_invalid_adapter():
+    registry = AgentAdapterRegistry()
+
+    with pytest.raises(ConfigurationError):
+        registry.register(object())
+
+
+def test_event_collector_captures_detached_tool_call():
+    collector = AgentEventCollector()
+    arguments = {"account_id": "A-1"}
+
+    event = collector.record_tool_call(
+        "lookup_account",
+        arguments,
+        output={"status": "active"},
+    )
+
+    arguments["account_id"] = "CHANGED"
+
+    assert len(collector) == 1
+    assert event.arguments["account_id"] == "A-1"
+    assert collector.to_list()[0]["tool_name"] == "lookup_account"
+
+
+def test_event_collector_enforces_capacity():
+    collector = AgentEventCollector(maximum_events=1)
+    collector.record_tool_call("first", {})
+
+    with pytest.raises(ExecutionLimitExceeded):
+        collector.record_tool_call("second", {})
+
+
+def test_callable_adapter_runner_returns_normalized_success():
+    adapter = CallableAgentAdapter("custom")
+    runner = AgentAdapterRunner()
+
+    result = runner.execute(
+        adapter,
+        lambda value: {"answer": value["question"]},
+        {"question": "hello"},
+    )
+
+    assert result.success is True
+    assert result.framework == "custom"
+    assert result.output == {"answer": "hello"}
+    assert result.error is None
+
+
+def test_callable_adapter_runner_captures_agent_failure():
+    def failing_agent(value):
+        raise RuntimeError("agent crashed")
+
+    result = AgentAdapterRunner().execute(
+        CallableAgentAdapter(),
+        failing_agent,
+        {"input": "test"},
+    )
+
+    assert result.success is False
+    assert result.output is None
+    assert "RuntimeError: agent crashed" == result.error
+
+
+def test_custom_adapter_can_emit_tool_events():
+    class RecordingAdapter(AgentAdapter):
+        def __init__(self):
+            super().__init__("recording")
+
+        def run(self, agent, input, *, context=None, events):
+            events.record_tool_call(
+                "search",
+                {"query": input},
+                output={"matches": 2},
+            )
+            return {"done": True}
+
+    result = AgentAdapterRunner().execute(
+        RecordingAdapter(),
+        object(),
+        "agent integrity",
+    )
+
+    assert result.success is True
+    assert len(result.tool_calls) == 1
+    assert result.tool_calls[0].tool_name == "search"
+    assert result.tool_calls[0].output == {"matches": 2}
+
+
+def test_adapter_runner_rejects_non_adapter():
+    with pytest.raises(ConfigurationError):
+        AgentAdapterRunner().execute(
+            object(),
+            object(),
+            {},
+        )
 

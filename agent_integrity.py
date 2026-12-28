@@ -1495,7 +1495,11 @@ class ResourceLimits:
         ):
             value = getattr(self, name)
 
-            if not isinstance(value, int) or value <= 0:
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or value <= 0
+            ):
                 raise ValueError(
                     f"{name} must be a positive integer"
                 )
@@ -1566,24 +1570,26 @@ class ResourceTracker:
     def record_tool_call(self) -> int:
         self.check_deadline()
 
-        value = self._tool_calls.increment()
+        with self._lock:
+            current = self._tool_calls.get()
 
-        if value > self.limits.max_tool_calls:
-            raise ExecutionLimitExceeded(
-                "Maximum tool call count exceeded"
-            )
+            if current >= self.limits.max_tool_calls:
+                raise ExecutionLimitExceeded(
+                    "Maximum tool call count exceeded"
+                )
 
-        return value
+            return self._tool_calls.increment()
 
     def record_event(self) -> int:
-        value = self._event_count.increment()
+        with self._lock:
+            current = self._event_count.get()
 
-        if value > self.limits.max_events:
-            raise ExecutionLimitExceeded(
-                "Maximum event count exceeded"
-            )
+            if current >= self.limits.max_events:
+                raise ExecutionLimitExceeded(
+                    "Maximum event count exceeded"
+                )
 
-        return value
+            return self._event_count.increment()
 
     def enter_depth(self) -> int:
         self.check_deadline()
@@ -2993,10 +2999,17 @@ class ToolInterceptor:
                 "ToolInterceptor requires a ToolRegistry"
             )
 
-        if not isinstance(max_calls, int) or max_calls <= 0:
+        if (
+            isinstance(max_calls, bool)
+            or not isinstance(max_calls, int)
+            or max_calls <= 0
+        ):
             raise ConfigurationError(
                 "max_calls must be a positive integer"
             )
+
+        if not isinstance(strict, bool):
+            raise ConfigurationError("strict must be a boolean")
 
         self.registry = registry
         self.max_calls = max_calls
@@ -3026,14 +3039,15 @@ class ToolInterceptor:
             return True
 
     def _check_call_limit(self):
-        current = self._call_counter.increment()
+        with self._lock:
+            current = self._call_counter.get()
 
-        if current > self.max_calls:
-            raise ExecutionLimitExceeded(
-                f"Maximum tool call limit exceeded: {self.max_calls}"
-            )
+            if current >= self.max_calls:
+                raise ExecutionLimitExceeded(
+                    f"Maximum tool call limit exceeded: {self.max_calls}"
+                )
 
-        return current
+            return self._call_counter.increment()
 
     def _validate_arguments(self, arguments, definition):
         normalized = normalize_json(dict(arguments or {}))
@@ -4682,23 +4696,49 @@ class ChaosFaultRule:
                 f"Unsupported chaos fault type: {self.fault_type}"
             )
 
-        if not 0.0 <= self.probability <= 1.0:
+        if (
+            isinstance(self.probability, bool)
+            or not isinstance(self.probability, (int, float))
+            or not math.isfinite(self.probability)
+            or not 0.0 <= self.probability <= 1.0
+        ):
             raise ConfigurationError(
-                "Chaos probability must be between 0 and 1"
+                "probability must be finite and between 0 and 1"
             )
 
-        if self.max_triggers is not None and self.max_triggers < 1:
-            raise ConfigurationError(
-                "max_triggers must be positive or None"
-            )
+        if self.max_triggers is not None:
+            if (
+                isinstance(self.max_triggers, bool)
+                or not isinstance(self.max_triggers, int)
+                or self.max_triggers < 1
+            ):
+                raise ConfigurationError(
+                    "max_triggers must be a positive integer or None"
+                )
 
-        if self.delay_seconds < 0:
+        if (
+            isinstance(self.delay_seconds, bool)
+            or not isinstance(self.delay_seconds, (int, float))
+            or not math.isfinite(self.delay_seconds)
+            or self.delay_seconds < 0
+        ):
             raise ConfigurationError(
-                "delay_seconds cannot be negative"
+                "delay_seconds must be finite and non-negative"
             )
 
         if not isinstance(self.tool_names, tuple):
             raise ConfigurationError("tool_names must be a tuple")
+
+        for name in self.tool_names:
+            require_non_empty_string(name, "tool name")
+
+        if not isinstance(self.exception_message, str):
+            raise ConfigurationError(
+                "exception_message must be a string"
+            )
+
+        if not isinstance(self.enabled, bool):
+            raise ConfigurationError("enabled must be a boolean")
 
         if not isinstance(self.metadata, Mapping):
             raise ConfigurationError("metadata must be a mapping")
@@ -4786,22 +4826,39 @@ class ChaosEngine:
         max_delay_seconds: float = 10.0,
         max_events: int = 10000,
     ):
-        if max_delay_seconds < 0:
+        if not isinstance(enabled, bool):
+            raise ConfigurationError("enabled must be a boolean")
+
+        if not isinstance(seed, str) or not seed:
+            raise ConfigurationError("seed must be a non-empty string")
+
+        if (
+            isinstance(max_delay_seconds, bool)
+            or not isinstance(max_delay_seconds, (int, float))
+            or not math.isfinite(max_delay_seconds)
+            or max_delay_seconds < 0
+        ):
             raise ConfigurationError(
-                "max_delay_seconds cannot be negative"
+                "max_delay_seconds must be finite and non-negative"
             )
 
-        if max_events < 1:
-            raise ConfigurationError("max_events must be positive")
+        if (
+            isinstance(max_events, bool)
+            or not isinstance(max_events, int)
+            or max_events < 1
+        ):
+            raise ConfigurationError(
+                "max_events must be a positive integer"
+            )
 
-        self.enabled = bool(enabled)
-        self.seed = str(seed)
+        self.enabled = enabled
+        self.seed = seed
         self.max_delay_seconds = float(max_delay_seconds)
-        self.max_events = int(max_events)
+        self.max_events = max_events
 
-        self._rules: dict[str, ChaosFaultRule] = {}
-        self._trigger_counts: dict[str, int] = {}
-        self._events: list[ChaosEvent] = []
+        self._rules = {}
+        self._trigger_counts = {}
+        self._events = []
         self._lock = threading.RLock()
 
     def add_rule(self, rule: ChaosFaultRule):
@@ -4843,8 +4900,11 @@ class ChaosEngine:
             ]
 
     def set_enabled(self, enabled: bool):
+        if not isinstance(enabled, bool):
+            raise ValidationError("enabled must be a boolean")
+
         with self._lock:
-            self.enabled = bool(enabled)
+            self.enabled = enabled
 
     def _matches_tool(
         self,
@@ -6515,7 +6575,13 @@ class ExecutionTimeoutExecutor:
     indicates success=False.
     """
 
-    def __init__(self, executor, timeout_seconds):
+    def __init__(
+        self,
+        executor,
+        timeout_seconds,
+        max_workers=64,
+        max_history=1000,
+    ):
         if not callable(getattr(executor, "execute", None)):
             raise ValidationError(
                 "executor must provide an execute method"
@@ -6531,8 +6597,23 @@ class ExecutionTimeoutExecutor:
                 "timeout_seconds must be a finite positive number"
             )
 
+        for name, value in (
+            ("max_workers", max_workers),
+            ("max_history", max_history),
+        ):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or value < 1
+            ):
+                raise ValidationError(
+                    f"{name} must be a positive integer"
+                )
+
         self.executor = executor
         self.timeout_seconds = float(timeout_seconds)
+        self.max_workers = max_workers
+        self.max_history = max_history
 
         self._guard = threading.RLock()
         self._history = []
@@ -6588,6 +6669,23 @@ class ExecutionTimeoutExecutor:
         else:
             self._late_unknown_outcomes += 1
 
+    def _prune_workers_locked(self):
+        # Keep completed execution history bounded.
+        # Never discard a worker that is still running.
+        while len(self._workers) >= self.max_history:
+            completed_id = next(
+                (
+                    execution_id
+                    for execution_id, worker in self._workers.items()
+                    if worker["worker_completed"]
+                ),
+                None,
+            )
+
+            if completed_id is None:
+                break
+
+            self._workers.pop(completed_id, None)
     def execute(self, request, *args, **kwargs):
         tool_name = getattr(request, "tool_name", None)
 
@@ -6599,6 +6697,20 @@ class ExecutionTimeoutExecutor:
         execution_id = new_id("timeout")
         started_at = utc_timestamp()
         started_clock = monotonic_timestamp()
+
+        with self._guard:
+            active_workers = sum(
+                not worker["worker_completed"]
+                for worker in self._workers.values()
+            )
+
+            if active_workers >= self.max_workers:
+                raise ExecutionLimitExceeded(
+                    "Maximum active timeout workers reached. "
+                    "Existing background executions are not cancelled."
+                )
+
+            self._prune_workers_locked()
 
         completed = threading.Event()
 
@@ -6956,6 +7068,7 @@ class ConcurrentExecutionRunner:
         self,
         executor,
         max_workers: int = 10,
+        resource_key_fields=None,
     ):
         if not callable(getattr(executor, "execute", None)):
             raise ValidationError(
@@ -6972,24 +7085,63 @@ class ConcurrentExecutionRunner:
                 "max_workers must be between 1 and 256"
             )
 
+        fields = (
+            self.RESOURCE_KEYS
+            if resource_key_fields is None
+            else resource_key_fields
+        )
+
+        if not isinstance(fields, (list, tuple, set, frozenset)):
+            raise ValidationError(
+                "resource_key_fields must be a collection of strings"
+            )
+
+        normalized_fields = set()
+
+        for field_name in fields:
+            require_non_empty_string(
+                field_name,
+                "resource key field",
+            )
+            normalized_fields.add(field_name)
+
         self.executor = executor
         self.max_workers = max_workers
+        self.resource_key_fields = tuple(sorted(normalized_fields))
 
         self._history = []
         self._lock = threading.RLock()
 
     @staticmethod
-    def _resource_identity(request):
+    def _resource_identity(request, resource_key_fields=None):
         arguments = request.arguments
 
-        for key in ConcurrentExecutionRunner.RESOURCE_KEYS:
-            if key in arguments:
-                return (
-                    key,
-                    canonical_json(arguments[key]),
-                )
+        if not isinstance(arguments, Mapping):
+            return ()
 
-        return None
+        fields = (
+            ConcurrentExecutionRunner.RESOURCE_KEYS
+            if resource_key_fields is None
+            else resource_key_fields
+        )
+
+        identities = []
+
+        for key in fields:
+            if key not in arguments:
+                continue
+
+            value = arguments[key]
+
+            if value is None:
+                continue
+
+            identities.append((
+                key,
+                canonical_json(value),
+            ))
+
+        return tuple(sorted(set(identities)))
 
     @staticmethod
     def _overlaps(first, second):
@@ -7100,24 +7252,31 @@ class ConcurrentExecutionRunner:
                     "tool_name": first.tool_name,
                 })
 
-                if first.tool_name != second.tool_name:
-                    continue
-
-                first_resource = self._resource_identity(
-                    requests[first.index]
+                first_resources = set(
+                    self._resource_identity(
+                        requests[first.index],
+                        self.resource_key_fields,
+                    )
                 )
 
-                second_resource = self._resource_identity(
-                    requests[second.index]
+                second_resources = set(
+                    self._resource_identity(
+                        requests[second.index],
+                        self.resource_key_fields,
+                    )
                 )
 
-                if (
-                    first_resource is not None
-                    and first_resource == second_resource
-                ):
+                shared_resources = sorted(
+                    first_resources.intersection(second_resources)
+                )
+
+                for resource in shared_resources:
                     potential_conflicts.append({
-                        "tool_name": first.tool_name,
-                        "resource": first_resource,
+                        "tool_names": [
+                            first.tool_name,
+                            second.tool_name,
+                        ],
+                        "resource": resource,
                         "request_indices": [
                             first.index,
                             second.index,
@@ -8010,7 +8169,36 @@ class ResourceLockManager:
 
         self._validate_timeout(timeout)
 
-        keys = sorted(set(resource_keys))
+        if isinstance(resource_keys, (str, bytes)):
+            raise ValidationError(
+                "resource_keys must be a collection of hashable keys"
+            )
+
+        if not isinstance(resource_keys, (list, tuple, set, frozenset)):
+            raise ValidationError(
+                "resource_keys must be a list, tuple, set, or frozenset"
+            )
+
+        # Canonical serialization provides deterministic ordering.
+        # Original hashable keys are retained for lock identity.
+        unique = {}
+
+        for key in resource_keys:
+            try:
+                hash(key)
+                canonical_key = canonical_json(key)
+            except Exception as exc:
+                raise ValidationError(
+                    "Every resource key must be hashable and JSON-serializable"
+                ) from exc
+
+            unique.setdefault(canonical_key, key)
+
+        keys = [
+            unique[canonical_key]
+            for canonical_key in sorted(unique)
+        ]
+
         entries = []
 
         with self._guard:
@@ -8397,4 +8585,301 @@ class ToolConcurrencyLimiter:
                     for tool_name, entry in self._entries.items()
                 },
             }
+
+
+
+# PHASE 2: FRAMEWORK ADAPTER FOUNDATION
+
+# ============================================================================
+# PHASE 2: FRAMEWORK ADAPTER FOUNDATION
+# ============================================================================
+
+@dataclass(frozen=True)
+class AgentToolCallEvent:
+    tool_name: str
+    arguments: Mapping[str, Any] = field(default_factory=dict)
+    call_id: str | None = None
+    output: Any = None
+    error: str | None = None
+    started_at: str = field(default_factory=utc_timestamp)
+    finished_at: str | None = None
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self):
+        validate_identifier(self.tool_name, "tool_name")
+
+        if self.call_id is None:
+            object.__setattr__(self, "call_id", new_id("call"))
+        else:
+            validate_identifier(self.call_id, "call_id")
+
+        if not isinstance(self.arguments, Mapping):
+            raise ValidationError("Tool call arguments must be a mapping")
+
+        if not isinstance(self.metadata, Mapping):
+            raise ValidationError("Tool call metadata must be a mapping")
+
+        if self.error is not None and not isinstance(self.error, str):
+            raise ValidationError("Tool call error must be a string or None")
+
+        object.__setattr__(
+            self, "arguments", normalize_json(dict(self.arguments))
+        )
+        object.__setattr__(
+            self, "metadata", normalize_json(dict(self.metadata))
+        )
+
+        if self.output is not None:
+            object.__setattr__(self, "output", normalize_json(self.output))
+
+    def to_dict(self):
+        return {
+            "tool_name": self.tool_name,
+            "arguments": safe_copy(dict(self.arguments)),
+            "call_id": self.call_id,
+            "output": safe_copy(self.output),
+            "error": self.error,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "metadata": safe_copy(dict(self.metadata)),
+        }
+
+
+class AgentEventCollector:
+    """Thread-safe collector for normalized agent tool-call events."""
+
+    def __init__(self, maximum_events=10000):
+        if (
+            isinstance(maximum_events, bool)
+            or not isinstance(maximum_events, int)
+            or maximum_events <= 0
+        ):
+            raise ConfigurationError(
+                "maximum_events must be a positive integer"
+            )
+
+        self.maximum_events = maximum_events
+        self._events = []
+        self._lock = threading.RLock()
+
+    def record_tool_call(
+        self,
+        tool_name,
+        arguments,
+        *,
+        call_id=None,
+        output=None,
+        error=None,
+        started_at=None,
+        finished_at=None,
+        metadata=None,
+    ):
+        event = AgentToolCallEvent(
+            tool_name=tool_name,
+            arguments=arguments,
+            call_id=call_id,
+            output=output,
+            error=error,
+            started_at=started_at or utc_timestamp(),
+            finished_at=finished_at,
+            metadata=metadata or {},
+        )
+
+        with self._lock:
+            if len(self._events) >= self.maximum_events:
+                raise ExecutionLimitExceeded(
+                    "Maximum adapter event capacity exceeded"
+                )
+            self._events.append(event)
+
+        return event
+
+    def snapshot(self):
+        with self._lock:
+            return tuple(self._events)
+
+    def to_list(self):
+        return [event.to_dict() for event in self.snapshot()]
+
+    def clear(self):
+        with self._lock:
+            self._events.clear()
+
+    def __len__(self):
+        with self._lock:
+            return len(self._events)
+
+
+class AgentAdapter:
+    """
+    Framework-neutral adapter contract.
+
+    Implementations translate a framework's native execution into
+    a normal Python result and report observed tool calls to `events`.
+    """
+
+    def __init__(self, framework, version=None):
+        self.framework = validate_identifier(framework, "framework")
+
+        if version is not None and not isinstance(version, str):
+            raise ConfigurationError("Adapter version must be a string")
+
+        self.version = version
+
+    def run(self, agent, input, *, context=None, events):
+        raise NotImplementedError(
+            "Agent adapters must implement run()"
+        )
+
+
+class CallableAgentAdapter(AgentAdapter):
+    """Adapter for a normal Python callable: agent(input) -> output."""
+
+    def __init__(self, framework="custom", version=None):
+        super().__init__(framework=framework, version=version)
+
+    def run(self, agent, input, *, context=None, events):
+        if not callable(agent):
+            raise ConfigurationError(
+                "CallableAgentAdapter requires a callable agent"
+            )
+
+        return agent(input)
+
+
+@dataclass(frozen=True)
+class AgentRunResult:
+    framework: str
+    success: bool
+    output: Any = None
+    error: str | None = None
+    duration_seconds: float = 0.0
+    tool_calls: tuple[AgentToolCallEvent, ...] = ()
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+    started_at: str | None = None
+    finished_at: str | None = None
+
+    def to_dict(self):
+        return {
+            "framework": self.framework,
+            "success": self.success,
+            "output": safe_copy(self.output),
+            "error": self.error,
+            "duration_seconds": self.duration_seconds,
+            "tool_calls": [event.to_dict() for event in self.tool_calls],
+            "metadata": safe_copy(dict(self.metadata)),
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+        }
+
+
+class AgentAdapterRegistry:
+    """Thread-safe registry of framework adapters."""
+
+    def __init__(self):
+        self._adapters = {}
+        self._lock = threading.RLock()
+
+    def register(self, adapter, *, overwrite=False):
+        if not isinstance(adapter, AgentAdapter):
+            raise ConfigurationError(
+                "Registered adapter must inherit from AgentAdapter"
+            )
+
+        if not isinstance(overwrite, bool):
+            raise ConfigurationError("overwrite must be a boolean")
+
+        with self._lock:
+            if adapter.framework in self._adapters and not overwrite:
+                raise ConfigurationError(
+                    f"Adapter already registered: {adapter.framework}"
+                )
+
+            self._adapters[adapter.framework] = adapter
+
+        return adapter
+
+    def get(self, framework):
+        validate_identifier(framework, "framework")
+
+        with self._lock:
+            adapter = self._adapters.get(framework)
+
+        if adapter is None:
+            raise ConfigurationError(
+                f"No adapter registered for framework: {framework}"
+            )
+
+        return adapter
+
+    def unregister(self, framework):
+        validate_identifier(framework, "framework")
+
+        with self._lock:
+            return self._adapters.pop(framework, None)
+
+    def names(self):
+        with self._lock:
+            return tuple(sorted(self._adapters))
+
+    def count(self):
+        with self._lock:
+            return len(self._adapters)
+
+
+class AgentAdapterRunner:
+    """Executes an adapter and returns one normalized result format."""
+
+    def execute(
+        self,
+        adapter,
+        agent,
+        input,
+        *,
+        context=None,
+        metadata=None,
+    ):
+        if not isinstance(adapter, AgentAdapter):
+            raise ConfigurationError(
+                "adapter must inherit from AgentAdapter"
+            )
+
+        if not isinstance(metadata or {}, Mapping):
+            raise ValidationError("metadata must be a mapping")
+
+        normalized_metadata = normalize_json(dict(metadata or {}))
+        events = AgentEventCollector()
+        started_at = utc_timestamp()
+        started_clock = monotonic_timestamp()
+
+        output = None
+        error = None
+        success = False
+
+        try:
+            normalized_input = normalize_json(input)
+            raw_output = adapter.run(
+                agent,
+                normalized_input,
+                context=context,
+                events=events,
+            )
+            output = normalize_json(raw_output)
+            success = True
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+
+        finished_at = utc_timestamp()
+
+        return AgentRunResult(
+            framework=adapter.framework,
+            success=success,
+            output=output,
+            error=error,
+            duration_seconds=elapsed_time(started_clock),
+            tool_calls=events.snapshot(),
+            metadata=normalized_metadata,
+            started_at=started_at,
+            finished_at=finished_at,
+        )
 
