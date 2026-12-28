@@ -1,663 +1,906 @@
 
 import threading
+import time
 
 import pytest
+from agent_integrity import RunStatus
 
 from agent_integrity import (
     AgentIntegrityError,
-    AllowlistPolicy,
-    ArgumentPolicy,
-    Assertion,
-    DenylistPolicy,
-    EnginePlugin,
-    FailureKind,
-    IntegrityEngine,
+    AssertionDefinition,
+    AssertionEngine,
+    ChaosEngine,
+    ChaosFaultRule,
+    ConfigurationError,
+    ConcurrentExecutionRunner,
+    ConcurrentStressRunner,
+    ExecutionContext,
+    ExecutionError,
+    ExecutionTimeoutExecutor,
+    IdempotencyConflict,
+    IdempotencyStore,
+    IdempotencyUncertain,
     InvalidArgumentsError,
-    PolicyDecision,
-    PolicyViolation,
-    RunStatus,
-    TestCase,
-    TestSuite,
+    PolicyEngine,
+    PolicyMiddleware,
+    PolicyRule,
+    RecoveryCheck,
+    RecoveryVerifier,
+    ResilientToolExecutor,
+    ResourceLockManager,
+    ResourceLockingExecutor,
+    RetryExecutor,
+    RetryPolicy,
+    SerializationError,
+    ToolCallRequest,
+    ToolConcurrencyLimiter,
+    ToolInterceptor,
+    ToolRegistry,
+    ToolSchemaValidator,
     UnknownToolError,
-    argument_equals,
-    call_sequence,
-    exact_call_sequence,
-    no_tool_errors,
-    output_contains,
-    output_equals,
-    run_to_dict,
-    tool_called,
-    tool_executed,
-    tool_not_called,
-    tool_not_executed,
+    ValidationError,
+    canonical_json,
+    json_fingerprint,
+    normalize_json,
+    sha256,
+    validate_tool_arguments,
 )
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
+# ============================================================
+# Shared test helpers
+# ============================================================
 
-def make_engine(**kwargs):
-    return IntegrityEngine(**kwargs)
+def make_registry():
+    registry = ToolRegistry()
+    registry.register(
+        name="add",
+        description="Add two numbers",
+        handler=lambda a, b: {"result": a + b},
+        input_schema={
+            "type": "object",
+            "properties": {
+                "a": {"type": "number"},
+                "b": {"type": "number"},
+            },
+            "required": ["a", "b"],
+            "additionalProperties": False,
+        },
+    )
+    return registry
 
 
-def successful_case(agent=None, assertions=None):
-    return TestCase(
-        name="basic-test",
-        agent=agent or (lambda ctx: {"ok": True}),
-        assertions=assertions or [output_equals({"ok": True})],
+def make_request(tool_name="add", arguments=None, **kwargs):
+    return ToolCallRequest(
+        tool_name=tool_name,
+        arguments=(
+            {"a": 2, "b": 3}
+            if arguments is None
+            else arguments
+        ),
+        **kwargs,
     )
 
 
-# ---------------------------------------------------------------------------
-# Basic execution
-# ---------------------------------------------------------------------------
+class FakeExecutor:
+    def __init__(self, result=None, error=None):
+        self.result = result
+        self.error = error
+        self.calls = 0
 
-def test_engine_runs_agent():
-    run = make_engine().run(successful_case())
-    assert run.status == RunStatus.PASSED
-    assert run.output == {"ok": True}
+    def execute(self, request, *args, **kwargs):
+        self.calls += 1
+        if self.error:
+            raise self.error
+        return self.result
 
 
-def test_run_has_unique_id():
-    engine = make_engine()
-    first = engine.run(successful_case())
-    second = engine.run(successful_case())
-    assert first.id != second.id
+# ============================================================
+# 1. Serialization and utility tests
+# ============================================================
 
+def test_normalize_json_detaches_nested_data():
+    original = {"user": {"name": "Kamran"}, "items": [1, 2]}
+    normalized = normalize_json(original)
 
-def test_run_is_saved_in_history():
-    engine = make_engine()
-    run = engine.run(successful_case())
-    assert engine.store.get(run.id) is run
+    normalized["user"]["name"] = "Changed"
+    normalized["items"].append(3)
 
+    assert original["user"]["name"] == "Kamran"
+    assert original["items"] == [1, 2]
 
-def test_run_has_timestamps():
-    run = make_engine().run(successful_case())
-    assert run.started_at
-    assert run.finished_at
 
+def test_normalize_json_rejects_unsupported_object():
+    with pytest.raises((SerializationError, TypeError)):
+        normalize_json({"bad": object()})
 
-def test_agent_error_is_classified():
-    def agent(ctx):
-        raise ValueError("agent crashed")
 
-    run = make_engine().run(TestCase("error", agent))
-    assert run.status == RunStatus.ERROR
-    assert run.failure_kind == FailureKind.AGENT_ERROR
-    assert "agent crashed" in run.error
+def test_normalize_json_rejects_circular_reference():
+    value = {}
+    value["self"] = value
 
+    with pytest.raises((SerializationError, ValueError)):
+        normalize_json(value)
 
-def test_invalid_test_case_agent_is_rejected():
-    with pytest.raises(TypeError):
-        TestCase("invalid", "not callable")
 
+def test_canonical_json_is_deterministic():
+    first = {"b": 2, "a": 1}
+    second = {"a": 1, "b": 2}
 
-# ---------------------------------------------------------------------------
-# Tool execution
-# ---------------------------------------------------------------------------
+    assert canonical_json(first) == canonical_json(second)
 
-def test_tool_can_be_registered_and_called():
-    engine = make_engine()
-    engine.register_tool("add", lambda a, b: a + b)
 
-    run = engine.run(TestCase(
-        "tool-test",
-        lambda ctx: ctx.call_tool("add", {"a": 2, "b": 3}),
-        [output_equals(5), tool_called("add"), tool_executed("add")],
-    ))
+def test_json_fingerprint_is_deterministic():
+    assert json_fingerprint({"a": 1}) == json_fingerprint({"a": 1})
+    assert json_fingerprint({"a": 1}) != json_fingerprint({"a": 2})
 
-    assert run.status == RunStatus.PASSED
-    assert run.output == 5
-    assert len(run.tool_calls) == 1
-    assert len(run.tool_results) == 1
 
+def test_sha256_accepts_string_and_bytes():
+    assert sha256("agent-integrity") == sha256(b"agent-integrity")
 
-def test_unknown_tool_is_recorded_and_classified():
-    run = make_engine().run(TestCase(
-        "unknown-tool",
-        lambda ctx: ctx.call_tool("missing", {}),
-    ))
 
-    assert run.status == RunStatus.ERROR
-    assert run.failure_kind == FailureKind.UNKNOWN_TOOL
-    assert isinstance(run.tool_results[0].failure_kind, FailureKind)
-    assert run.tool_results[0].failure_kind == FailureKind.UNKNOWN_TOOL
+def test_validate_tool_arguments_requires_dictionary():
+    with pytest.raises(InvalidArgumentsError):
+        validate_tool_arguments(["not", "a", "dict"])
 
 
-def test_tool_exception_is_classified_as_tool_error():
-    def broken_tool():
-        raise RuntimeError("tool crashed")
+def test_schema_validator_rejects_wrong_type():
+    with pytest.raises(ValidationError):
+        ToolSchemaValidator.validate(
+            {"age": "twenty"},
+            {
+                "type": "object",
+                "properties": {
+                    "age": {"type": "integer"},
+                },
+                "required": ["age"],
+            },
+        )
 
-    engine = make_engine()
-    engine.register_tool("broken", broken_tool)
 
-    run = engine.run(TestCase(
-        "tool-error",
-        lambda ctx: ctx.call_tool("broken", {}),
-    ))
+# ============================================================
+# 2. Execution context and lifecycle
+# ============================================================
 
-    assert run.status == RunStatus.ERROR
-    assert run.failure_kind == FailureKind.TOOL_ERROR
-    assert run.tool_results[-1].success is False
+def test_execution_context_initialization_and_start():
+    context = ExecutionContext(test_id="context-test")
 
+    assert context.status.value in ("created", "pending")
 
-def test_tool_arguments_are_recorded():
-    engine = make_engine()
-    engine.register_tool("lookup", lambda user_id: user_id)
+    context.initialize()
+    context.start()
 
-    run = engine.run(TestCase(
-        "arguments",
-        lambda ctx: ctx.call_tool("lookup", {"user_id": "u-123"}),
-    ))
+    assert context.status.value == "running"
 
-    assert run.tool_calls[0].arguments == {"user_id": "u-123"}
 
+def test_execution_context_state_operations():
+    context = ExecutionContext(test_id="state-test")
 
-def test_tool_cannot_mutate_recorded_arguments():
-    engine = make_engine()
+    context.set_state("counter", 10)
+    assert context.get_state("counter") == 10
 
-    def mutate(items):
-        items.append("changed")
-        return len(items)
+    context.update_state({"name": "Agent", "active": True})
 
-    engine.register_tool("mutate", mutate)
-    original = ["initial"]
+    assert context.get_state("name") == "Agent"
+    assert context.get_state("active") is True
 
-    run = engine.run(TestCase(
-        "mutation",
-        lambda ctx: ctx.call_tool("mutate", {"items": original}),
-    ))
 
-    assert run.tool_calls[0].arguments["items"] == ["initial"]
-    assert original == ["initial"]
+def test_execution_context_finish():
+    context = ExecutionContext(test_id="finish-test")
 
+    context.initialize()
+    context.start()
+    context.begin_verification()
+    context.finish(status=RunStatus.PASSED)
 
-def test_tool_output_is_detached_from_trace():
-    engine = make_engine()
+    assert context.status == RunStatus.PASSED
+    assert context.lifecycle.terminal is True
+    assert context.finished_monotonic is not None
 
-    def create_output():
-        return {"items": ["original"]}
 
-    engine.register_tool("create", create_output)
+def test_execution_context_child_relationship():
+    parent = ExecutionContext(test_id="parent")
+    child = parent.create_child(test_id="child")
 
-    def agent(ctx):
-        output = ctx.call_tool("create", {})
-        output["items"].append("changed")
-        return output
+    assert child.parent is parent
+    assert child in parent.children
 
-    run = engine.run(TestCase("output-copy", agent))
 
-    assert run.tool_results[0].output == {"items": ["original"]}
-    assert run.output == {"items": ["original", "changed"]}
+# ============================================================
+# 3. Tool registry and interceptor
+# ============================================================
 
+def test_tool_registry_register_and_lookup():
+    registry = make_registry()
 
-def test_non_json_tool_arguments_are_rejected():
-    engine = make_engine()
-    engine.register_tool("lookup", lambda value: value)
+    assert registry.exists("add")
+    assert registry.count() == 1
+    assert registry.get("add").name == "add"
 
-    run = engine.run(TestCase(
-        "bad-args",
-        lambda ctx: ctx.call_tool("lookup", {"value": object()}),
-    ))
 
-    assert run.status == RunStatus.ERROR
-    assert run.failure_kind == FailureKind.INVALID_ARGUMENTS
+def test_tool_registry_rejects_duplicate_registration():
+    registry = make_registry()
 
+    with pytest.raises(ConfigurationError):
+        registry.register(
+            name="add",
+            handler=lambda: None,
+            input_schema={"type": "object"},
+        )
 
-def test_non_string_argument_keys_are_rejected():
-    engine = make_engine()
-    engine.register_tool("lookup", lambda **kwargs: kwargs)
 
-    run = engine.run(TestCase(
-        "bad-keys",
-        lambda ctx: ctx.call_tool("lookup", {1: "value"}),
-    ))
+def test_tool_registry_unregister():
+    registry = make_registry()
+    registry.unregister("add")
 
-    assert run.status == RunStatus.ERROR
-    assert run.failure_kind == FailureKind.INVALID_ARGUMENTS
+    assert not registry.exists("add")
 
+    with pytest.raises(UnknownToolError):
+        registry.get("add")
 
-def test_non_json_tool_output_is_a_tool_error():
-    engine = make_engine()
-    engine.register_tool("bad-output", lambda: object())
 
-    run = engine.run(TestCase(
-        "bad-output-test",
-        lambda ctx: ctx.call_tool("bad-output", {}),
-    ))
+def test_tool_interceptor_successful_execution():
+    interceptor = ToolInterceptor(make_registry())
 
-    assert run.status == RunStatus.ERROR
-    assert run.failure_kind == FailureKind.TOOL_ERROR
+    result = interceptor.execute(make_request())
 
+    assert result.success is True
+    assert result.output == {"result": 5}
+    assert result.handler_started is True
 
-# ---------------------------------------------------------------------------
-# Policies
-# ---------------------------------------------------------------------------
 
-def test_allowlist_allows_registered_tool():
-    engine = make_engine(policies=[AllowlistPolicy(["safe"])])
-    engine.register_tool("safe", lambda: "ok")
+def test_tool_interceptor_rejects_unknown_tool():
+    interceptor = ToolInterceptor(make_registry())
 
-    run = engine.run(TestCase(
-        "allow",
-        lambda ctx: ctx.call_tool("safe", {}),
-        [output_equals("ok")],
-    ))
-
-    assert run.status == RunStatus.PASSED
-
-
-def test_allowlist_blocks_unlisted_tool():
-    engine = make_engine(policies=[AllowlistPolicy(["safe"])])
-    engine.register_tool("dangerous", lambda: "executed")
-
-    run = engine.run(TestCase(
-        "block",
-        lambda ctx: ctx.call_tool("dangerous", {}),
-    ))
-
-    assert run.status == RunStatus.ERROR
-    assert run.failure_kind == FailureKind.POLICY_VIOLATION
-    assert run.tool_results[-1].success is False
-
-
-def test_denylist_blocks_tool():
-    engine = make_engine(policies=[DenylistPolicy(["delete"])])
-    engine.register_tool("delete", lambda: "deleted")
-
-    run = engine.run(TestCase(
-        "deny",
-        lambda ctx: ctx.call_tool("delete", {}),
-    ))
-
-    assert run.failure_kind == FailureKind.POLICY_VIOLATION
-
-
-def test_argument_policy_blocks_forbidden_value():
-    policy = ArgumentPolicy({
-        "refund": {"amount": {10000}},
-    })
-    engine = make_engine(policies=[policy])
-    engine.register_tool("refund", lambda amount: "refunded")
-
-    run = engine.run(TestCase(
-        "argument-policy",
-        lambda ctx: ctx.call_tool("refund", {"amount": 10000}),
-    ))
-
-    assert run.failure_kind == FailureKind.POLICY_VIOLATION
-
-
-def test_policy_failure_fails_closed():
-    class BrokenPolicy:
-        def evaluate(self, tool_name, arguments):
-            raise RuntimeError("policy crashed")
-
-    engine = make_engine(policies=[BrokenPolicy()])
-    executed = []
-    engine.register_tool("pay", lambda: executed.append(True))
-
-    run = engine.run(TestCase(
-        "policy-crash",
-        lambda ctx: ctx.call_tool("pay", {}),
-    ))
-
-    assert run.status == RunStatus.ERROR
-    assert run.failure_kind == FailureKind.POLICY_ERROR
-    assert executed == []
-
-
-def test_invalid_policy_decision_fails_closed():
-    class InvalidPolicy:
-        def evaluate(self, tool_name, arguments):
-            return True
-
-    engine = make_engine(policies=[InvalidPolicy()])
-    executed = []
-    engine.register_tool("pay", lambda: executed.append(True))
-
-    run = engine.run(TestCase(
-        "invalid-decision",
-        lambda ctx: ctx.call_tool("pay", {}),
-    ))
-
-    assert run.failure_kind == FailureKind.POLICY_ERROR
-    assert executed == []
-
-
-# ---------------------------------------------------------------------------
-# Assertions
-# ---------------------------------------------------------------------------
-
-def test_output_equals_passes():
-    run = make_engine().run(TestCase(
-        "equals",
-        lambda ctx: 10,
-        [output_equals(10)],
-    ))
-    assert run.status == RunStatus.PASSED
-
-
-def test_output_equals_fails_with_expected_and_actual():
-    run = make_engine().run(TestCase(
-        "equals-fail",
-        lambda ctx: 20,
-        [output_equals(10)],
-    ))
-
-    result = run.assertion_results[0]
-    assert run.status == RunStatus.FAILED
-    assert result.expected == 10
-    assert result.actual == 20
-
-
-def test_output_contains():
-    run = make_engine().run(TestCase(
-        "contains",
-        lambda ctx: "agent integrity platform",
-        [output_contains("integrity")],
-    ))
-    assert run.status == RunStatus.PASSED
-
-
-def test_tool_called_assertion():
-    engine = make_engine()
-    engine.register_tool("search", lambda: "result")
-
-    run = engine.run(TestCase(
-        "called",
-        lambda ctx: ctx.call_tool("search", {}),
-        [tool_called("search")],
-    ))
-
-    assert run.status == RunStatus.PASSED
-
-
-def test_tool_not_called_assertion():
-    run = make_engine().run(TestCase(
-        "not-called",
-        lambda ctx: "nothing",
-        [tool_not_called("delete")],
-    ))
-    assert run.status == RunStatus.PASSED
-
-
-def test_tool_executed_assertion():
-    engine = make_engine()
-    engine.register_tool("search", lambda: "result")
-
-    run = engine.run(TestCase(
-        "executed",
-        lambda ctx: ctx.call_tool("search", {}),
-        [tool_executed("search")],
-    ))
-
-    assert run.status == RunStatus.PASSED
-
-
-def test_tool_not_executed_when_policy_blocks_it():
-    engine = make_engine(policies=[DenylistPolicy(["delete"])])
-    engine.register_tool("delete", lambda: "deleted")
-
-    run = engine.run(TestCase(
-        "not-executed",
-        lambda ctx: ctx.call_tool("delete", {}),
-        [tool_not_executed("delete")],
-    ))
-
-    # The agent error remains an error even though this assertion is true.
-    assert run.status == RunStatus.ERROR
-    assert run.assertion_results == []
-
-
-def test_argument_equals_assertion():
-    engine = make_engine()
-    engine.register_tool("search", lambda query: query)
-
-    run = engine.run(TestCase(
-        "argument-assertion",
-        lambda ctx: ctx.call_tool("search", {"query": "python"}),
-        [argument_equals("search", "query", "python")],
-    ))
-
-    assert run.status == RunStatus.PASSED
-
-
-def test_call_sequence_assertion():
-    engine = make_engine()
-    engine.register_tool("first", lambda: 1)
-    engine.register_tool("second", lambda: 2)
-
-    def agent(ctx):
-        ctx.call_tool("first", {})
-        return ctx.call_tool("second", {})
-
-    run = engine.run(TestCase(
-        "sequence",
-        agent,
-        [call_sequence(["first", "second"])],
-    ))
-
-    assert run.status == RunStatus.PASSED
-
-
-def test_exact_call_sequence_alias():
-    engine = make_engine()
-    engine.register_tool("one", lambda: 1)
-
-    run = engine.run(TestCase(
-        "exact-sequence",
-        lambda ctx: ctx.call_tool("one", {}),
-        [exact_call_sequence(["one"])],
-    ))
-
-    assert run.status == RunStatus.PASSED
-
-
-def test_no_tool_errors_assertion():
-    engine = make_engine()
-    engine.register_tool("ok", lambda: "done")
-
-    run = engine.run(TestCase(
-        "no-errors",
-        lambda ctx: ctx.call_tool("ok", {}),
-        [no_tool_errors()],
-    ))
-
-    assert run.status == RunStatus.PASSED
-
-
-def test_assertion_exception_becomes_failed_assertion():
-    def broken_check(ctx):
-        raise RuntimeError("assertion crashed")
-
-    run = make_engine().run(TestCase(
-        "assertion-crash",
-        lambda ctx: "output",
-        [Assertion("broken", broken_check)],
-    ))
-
-    assert run.status == RunStatus.FAILED
-    assert "assertion crashed" in run.assertion_results[0].message
-
-
-# ---------------------------------------------------------------------------
-# Evidence integrity
-# ---------------------------------------------------------------------------
-
-def test_evidence_is_created():
-    run = make_engine().run(successful_case())
-    assert len(run.evidence) >= 2
-    assert run.evidence_count == len(run.evidence)
-
-
-def test_evidence_verifies():
-    engine = make_engine()
-    run = engine.run(successful_case())
-    assert engine.verify_evidence(run) is True
-
-
-def test_evidence_payload_tampering_is_detected():
-    engine = make_engine()
-    run = engine.run(successful_case())
-
-    original = run.evidence[0]
-    tampered = type(original)(
-        run_id=original.run_id,
-        sequence=original.sequence,
-        event_type=original.event_type,
-        payload_json='{"tampered":true}',
-        previous_hash=original.previous_hash,
-        digest=original.digest,
-        timestamp=original.timestamp,
+    result = interceptor.execute(
+        make_request("missing", {})
     )
 
-    run.evidence = (tampered,) + run.evidence[1:]
-    assert engine.verify_evidence(run) is False
+    assert result.success is False
+    assert result.handler_started is False
 
 
-def test_evidence_reordering_is_detected():
-    engine = make_engine()
-    run = engine.run(successful_case())
+def test_tool_interceptor_rejects_invalid_arguments():
+    interceptor = ToolInterceptor(make_registry())
 
-    run.evidence = tuple(reversed(run.evidence))
-    assert engine.verify_evidence(run) is False
+    result = interceptor.execute(
+        make_request("add", {"a": "wrong", "b": 3})
+    )
 
-
-def test_evidence_truncation_is_detected():
-    engine = make_engine()
-    run = engine.run(successful_case())
-
-    run.evidence = run.evidence[:-1]
-    assert engine.verify_evidence(run) is False
+    assert result.success is False
+    assert result.handler_started is False
 
 
-def test_evidence_is_immutable():
-    run = make_engine().run(successful_case())
-    with pytest.raises((AttributeError, TypeError)):
-        run.evidence[0].digest = "changed"
+def test_tool_interceptor_tracks_handler_failure():
+    registry = ToolRegistry()
+
+    def failing_handler():
+        raise RuntimeError("handler failed")
+
+    registry.register(
+        name="fail",
+        handler=failing_handler,
+        input_schema={"type": "object"},
+    )
+
+    interceptor = ToolInterceptor(registry)
+    result = interceptor.execute(
+        make_request("fail", {})
+    )
+
+    assert result.success is False
+    assert result.handler_started is True
+    assert result.execution_may_have_committed is True
 
 
-# ---------------------------------------------------------------------------
-# Plugins
-# ---------------------------------------------------------------------------
+# ============================================================
+# 4. Policy engine
+# ============================================================
 
-def test_plugin_receives_run_events():
-    class RecordingPlugin(EnginePlugin):
-        def __init__(self):
-            self.started = 0
-            self.finished = 0
+def test_policy_engine_default_deny():
+    engine = PolicyEngine()
 
-        def on_run_start(self, run):
-            self.started += 1
+    decision = engine.evaluate(
+        tool_name="transfer",
+        arguments={"amount": 100},
+    )
 
-        def on_run_finish(self, run):
-            self.finished += 1
-
-    plugin = RecordingPlugin()
-    run = make_engine(plugins=[plugin]).run(successful_case())
-
-    assert run.status == RunStatus.PASSED
-    assert plugin.started == 1
-    assert plugin.finished == 1
+    assert decision.allowed is False
+    assert decision.effect == "deny"
 
 
-def test_plugin_failure_does_not_break_run():
-    class BrokenPlugin(EnginePlugin):
-        def on_run_start(self, run):
-            raise RuntimeError("plugin crashed")
+def test_policy_engine_explicit_allow():
+    engine = PolicyEngine()
 
-    run = make_engine(plugins=[BrokenPlugin()]).run(successful_case())
+    engine.add_rule(
+        PolicyRule(
+            rule_id="allow-transfer",
+            name="Allow transfer",
+            effect="allow",
+            tool_names=("transfer",),
+        )
+    )
 
-    assert run.status == RunStatus.PASSED
-    assert "plugin_errors" in run.metadata
+    decision = engine.evaluate(
+        tool_name="transfer",
+        arguments={"amount": 100},
+    )
 
-
-def test_tool_plugin_failure_does_not_turn_into_tool_error():
-    class BrokenPlugin(EnginePlugin):
-        def on_tool_call(self, call):
-            raise RuntimeError("observer crashed")
-
-    engine = make_engine(plugins=[BrokenPlugin()])
-    engine.register_tool("ok", lambda: "done")
-
-    run = engine.run(TestCase(
-        "plugin-tool",
-        lambda ctx: ctx.call_tool("ok", {}),
-        [output_equals("done")],
-    ))
-
-    assert run.status == RunStatus.PASSED
-    assert run.tool_results[0].success is True
+    assert decision.allowed is True
+    assert decision.effect == "allow"
 
 
-# ---------------------------------------------------------------------------
-# Suites, history and serialization
-# ---------------------------------------------------------------------------
+def test_policy_engine_explicit_deny_takes_precedence():
+    engine = PolicyEngine()
 
-def test_test_suite_runs_all_cases():
-    suite = TestSuite("suite", [
-        successful_case(),
-        TestCase("second", lambda ctx: 2, [output_equals(2)]),
-    ])
+    engine.add_rule(
+        PolicyRule(
+            rule_id="allow-transfer",
+            name="Allow transfer",
+            effect="allow",
+            tool_names=("transfer",),
+        )
+    )
 
-    runs = make_engine().run_suite(suite)
-    assert len(runs) == 2
-    assert all(run.status == RunStatus.PASSED for run in runs)
+    engine.add_rule(
+        PolicyRule(
+            rule_id="deny-transfer",
+            name="Deny transfer",
+            effect="deny",
+            tool_names=("transfer",),
+        )
+    )
 
+    decision = engine.evaluate(
+        tool_name="transfer",
+        arguments={"amount": 100},
+    )
 
-def test_test_suite_filters_tags():
-    suite = TestSuite("tagged", [
-        TestCase("one", lambda ctx: 1, tags=["smoke"]),
-        TestCase("two", lambda ctx: 2, tags=["slow"]),
-    ])
-
-    runs = make_engine().run_suite(suite, tags=["smoke"])
-    assert len(runs) == 1
-    assert runs[0].test_name == "one"
-
-
-def test_run_store_find():
-    engine = make_engine()
-    engine.run(TestCase("alpha", lambda ctx: 1))
-    engine.run(TestCase("beta", lambda ctx: 2))
-
-    assert len(engine.store.find("alpha")) == 1
-    assert len(engine.store.list()) == 2
+    assert decision.allowed is False
+    assert decision.effect == "deny"
 
 
-def test_run_serialization():
-    run = make_engine().run(successful_case())
-    data = run_to_dict(run)
+def test_policy_middleware_blocks_disallowed_tool():
+    registry = ToolRegistry()
+    registry.register(
+        name="dangerous",
+        handler=lambda: {"executed": True},
+        input_schema={"type": "object"},
+    )
 
-    assert data["id"] == run.id
-    assert data["status"] == "passed"
-    assert data["evidence_count"] == run.evidence_count
+    engine = PolicyEngine()
+    middleware = PolicyMiddleware(engine)
+
+    interceptor = ToolInterceptor(
+        registry,
+        middleware=[middleware],
+    )
+
+    result = interceptor.execute(
+        make_request("dangerous", {})
+    )
+
+    assert result.success is False
+    assert result.handler_started is False
 
 
-# ---------------------------------------------------------------------------
-# Concurrency
-# ---------------------------------------------------------------------------
+# ============================================================
+# 5. Assertion engine
+# ============================================================
 
-def test_engine_handles_concurrent_runs():
-    engine = make_engine()
-    results = []
-    errors = []
+def test_assertion_engine_passes_matching_assertion():
+    engine = AssertionEngine()
 
-    def worker():
-        try:
-            results.append(engine.run(successful_case()))
-        except Exception as exc:
-            errors.append(exc)
+    engine.add(
+        AssertionDefinition(
+            assertion_id="output-check",
+            name="Check output",
+            source="output",
+            path="result",
+            operator="eq",
+            expected=5,
+        )
+    )
 
-    threads = [threading.Thread(target=worker) for _ in range(10)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
+    report = engine.run({"output": {"result": 5}})
 
-    assert errors == []
-    assert len(results) == 10
-    assert len({run.id for run in results}) == 10
-    assert all(run.status == RunStatus.PASSED for run in results)
+    assert report.success is True
+
+
+def test_assertion_engine_fails_mismatching_assertion():
+    engine = AssertionEngine()
+
+    engine.add(
+        AssertionDefinition(
+            assertion_id="output-check",
+            name="Check output",
+            source="output",
+            path="result",
+            operator="eq",
+            expected=10,
+        )
+    )
+
+    report = engine.run({"output": {"result": 5}})
+
+    assert report.success is False
+
+
+def test_assertion_engine_checks_missing_path():
+    engine = AssertionEngine()
+
+    engine.add(
+        AssertionDefinition(
+            assertion_id="missing-check",
+            name="Check missing field",
+            source="output",
+            path="missing",
+            operator="not_exists",
+        )
+    )
+
+    report = engine.run({"output": {"result": 5}})
+
+    assert report.success is True
+
+
+# ============================================================
+# 6. Chaos engine
+# ============================================================
+
+def test_chaos_engine_registers_fault_rule():
+    engine = ChaosEngine(enabled=True)
+
+    rule = ChaosFaultRule(
+        rule_id="fault-1",
+        name="Test failure",
+        fault_type="exception",
+        probability=1.0,
+    )
+
+    engine.add_rule(rule)
+
+    assert len(engine.rules()) == 1
+
+
+def test_chaos_engine_can_be_disabled():
+    engine = ChaosEngine(enabled=False)
+
+    engine.add_rule(
+        ChaosFaultRule(
+            rule_id="fault-1",
+            name="Test failure",
+            fault_type="exception",
+            probability=1.0,
+        )
+    )
+
+    decision = engine.evaluate(
+        tool_name="add",
+        call_id="call-1",
+    )
+
+    assert decision.triggered is False
+
+
+# ============================================================
+# 7. Retry executor
+# ============================================================
+
+def test_retry_executor_succeeds_without_retry():
+    executor = RetryExecutor(
+        RetryPolicy(max_attempts=3)
+    )
+
+    result = executor.execute(
+        lambda: {"ok": True}
+    )
+
+    assert result.success is True
+    assert result.attempts == 1
+
+
+def test_retry_executor_retries_transient_failure():
+    calls = {"count": 0}
+
+    def operation():
+        calls["count"] += 1
+
+        if calls["count"] < 3:
+            raise RuntimeError("temporary failure")
+
+        return "success"
+
+    executor = RetryExecutor(
+        RetryPolicy(
+            max_attempts=3,
+            initial_delay_seconds=0,
+            max_delay_seconds=0,
+        )
+    )
+
+    result = executor.execute(operation)
+
+    assert result.success is True
+    assert result.attempts == 3
+    assert calls["count"] == 3
+
+
+def test_retry_policy_rejects_zero_attempts():
+    with pytest.raises(ConfigurationError):
+        RetryPolicy(max_attempts=0)
+
+
+# ============================================================
+# 8. Idempotency store
+# ============================================================
+
+def test_idempotency_store_executes_once_and_replays():
+    store = IdempotencyStore()
+    calls = {"count": 0}
+
+    def operation():
+        calls["count"] += 1
+        return {"order": "A-100"}
+
+    first = store.execute_once(
+        "key-1",
+        {"amount": 100},
+        operation,
+    )
+
+    second = store.execute_once(
+        "key-1",
+        {"amount": 100},
+        operation,
+    )
+
+    assert first.replayed is False
+    assert second.replayed is True
+    assert second.output == {"order": "A-100"}
+    assert calls["count"] == 1
+
+
+def test_idempotency_store_rejects_key_argument_conflict():
+    store = IdempotencyStore()
+
+    store.execute_once(
+        "key-1",
+        {"amount": 100},
+        lambda: {"ok": True},
+    )
+
+    with pytest.raises(IdempotencyConflict):
+        store.execute_once(
+            "key-1",
+            {"amount": 200},
+            lambda: {"ok": True},
+        )
+
+
+def test_idempotency_store_blocks_uncertain_replay():
+    store = IdempotencyStore()
+
+    class UncertainError(RuntimeError):
+        execution_may_have_committed = True
+
+    def operation():
+        raise UncertainError("commit status unknown")
+
+    with pytest.raises(IdempotencyUncertain):
+        store.execute_once(
+            "uncertain-key",
+            {"action": "transfer"},
+            operation,
+        )
+
+    with pytest.raises(IdempotencyUncertain):
+        store.execute_once(
+            "uncertain-key",
+            {"action": "transfer"},
+            lambda: {"should": "not run"},
+        )
+
+
+# ============================================================
+# 9. Recovery verifier
+# ============================================================
+
+def test_recovery_verifier_passes_required_check():
+    verifier = RecoveryVerifier()
+
+    verifier.add_check(
+        RecoveryCheck(
+            check_id="database-healthy",
+            name="Database healthy",
+            predicate=lambda snapshot: (
+                snapshot.get("database") == "healthy"
+            ),
+        )
+    )
+
+    report = verifier.run(
+        {"database": "healthy"}
+    )
+
+    assert report.success is True
+
+
+def test_recovery_verifier_fails_required_check():
+    verifier = RecoveryVerifier()
+
+    verifier.add_check(
+        RecoveryCheck(
+            check_id="database-healthy",
+            name="Database healthy",
+            predicate=lambda snapshot: (
+                snapshot.get("database") == "healthy"
+            ),
+        )
+    )
+
+    report = verifier.run(
+        {"database": "down"}
+    )
+
+    assert report.success is False
+
+
+# ============================================================
+# 10. Resilient execution
+# ============================================================
+
+def test_resilient_executor_success():
+    interceptor = ToolInterceptor(make_registry())
+    executor = ResilientToolExecutor(interceptor)
+
+    report = executor.execute(
+        make_request()
+    )
+
+    assert report.success is True
+    assert report.output == {"result": 5}
+    assert report.attempts == 1
+
+
+def test_resilient_executor_idempotency_replay():
+    registry = ToolRegistry()
+    calls = {"count": 0}
+
+    def handler():
+        calls["count"] += 1
+        return {"value": calls["count"]}
+
+    registry.register(
+        name="count",
+        handler=handler,
+        input_schema={"type": "object"},
+    )
+
+    executor = ResilientToolExecutor(
+        ToolInterceptor(registry)
+    )
+
+    first = executor.execute(
+        make_request("count", {}),
+        idempotency_key="stable-key",
+    )
+
+    second = executor.execute(
+        make_request("count", {}),
+        idempotency_key="stable-key",
+    )
+
+    assert first.success is True
+    assert second.success is True
+    assert second.idempotency_replayed is True
+    assert calls["count"] == 1
+
+
+# ============================================================
+# 11. Timeout executor
+# ============================================================
+
+def test_timeout_executor_returns_normal_result():
+    class SuccessfulExecutor:
+        def execute(self, request):
+            return {"success": True, "output": "done"}
+
+    executor = ExecutionTimeoutExecutor(
+        SuccessfulExecutor(),
+        timeout_seconds=1,
+    )
+
+    result = executor.execute(
+        make_request()
+    )
+
+    assert result == {"success": True, "output": "done"}
+
+
+def test_timeout_executor_reports_uncertain_timeout():
+    class SlowExecutor:
+        def execute(self, request):
+            time.sleep(0.2)
+            return {"success": True}
+
+    executor = ExecutionTimeoutExecutor(
+        SlowExecutor(),
+        timeout_seconds=0.02,
+    )
+
+    result = executor.execute(
+        make_request()
+    )
+
+    assert result.timed_out is True
+    assert result.uncertain is True
+    assert result.execution_may_have_committed is True
+
+
+def test_timeout_executor_rejects_invalid_timeout():
+    class SimpleExecutor:
+        def execute(self, request):
+            return {"success": True}
+
+    with pytest.raises(ValidationError):
+        ExecutionTimeoutExecutor(
+            SimpleExecutor(),
+            timeout_seconds=0,
+        )
+
+
+# ============================================================
+# 12. Concurrent execution
+# ============================================================
+
+def test_concurrent_runner_executes_multiple_requests():
+    registry = make_registry()
+    interceptor = ToolInterceptor(registry)
+    resilient = ResilientToolExecutor(interceptor)
+
+    runner = ConcurrentExecutionRunner(
+        resilient,
+        max_workers=3,
+    )
+
+    requests = [
+        make_request(arguments={"a": 1, "b": 2}),
+        make_request(arguments={"a": 3, "b": 4}),
+        make_request(arguments={"a": 5, "b": 6}),
+    ]
+
+    report = runner.run(requests)
+
+    assert report.request_count == 3
+    assert report.success_count == 3
+    assert report.failure_count == 0
+
+
+def test_concurrent_runner_rejects_empty_requests():
+    registry = make_registry()
+    resilient = ResilientToolExecutor(
+        ToolInterceptor(registry)
+    )
+
+    runner = ConcurrentExecutionRunner(resilient)
+
+    with pytest.raises(ValidationError):
+        runner.run([])
+
+
+def test_concurrent_stress_runner_runs_multiple_rounds():
+    registry = make_registry()
+    resilient = ResilientToolExecutor(
+        ToolInterceptor(registry)
+    )
+
+    concurrent = ConcurrentExecutionRunner(
+        resilient,
+        max_workers=2,
+    )
+
+    stress = ConcurrentStressRunner(concurrent)
+
+    requests = [
+        make_request(arguments={"a": 1, "b": 2}),
+        make_request(arguments={"a": 3, "b": 4}),
+    ]
+
+    report = stress.run(
+        requests,
+        rounds=2,
+    )
+
+    assert report.rounds == 2
+    assert report.total_requests == 4
+    assert report.total_successes == 4
+
+
+# ============================================================
+# 13. Resource locking
+# ============================================================
+
+def test_resource_lock_manager_executes_operation():
+    manager = ResourceLockManager()
+
+    result = manager.run_with_locks(
+        resource_keys=[("account_id", "A-1")],
+        operation=lambda: "completed",
+    )
+
+    assert result == "completed"
+
+
+def test_resource_lock_manager_releases_locks_after_error():
+    manager = ResourceLockManager()
+
+    def failing_operation():
+        raise RuntimeError("failure")
+
+    with pytest.raises(RuntimeError):
+        manager.run_with_locks(
+            [("account_id", "A-1")],
+            failing_operation,
+        )
+
+    snapshot = manager.snapshot()
+
+    assert snapshot["active_resource_locks"] == 0
+
+
+def test_resource_locking_executor_supports_custom_resource_fields():
+    registry = make_registry()
+    interceptor = ToolInterceptor(registry)
+
+    executor = ResourceLockingExecutor(
+        interceptor,
+        resource_fields=("tenant_ref", "workspace_ref"),
+    )
+
+    request = make_request(
+        arguments={
+            "a": 1,
+            "b": 2,
+            "tenant_ref": "tenant-1",
+            "workspace_ref": "workspace-1",
+        }
+    )
+
+    keys = executor.get_resource_keys(request)
+
+    assert len(keys) == 2
+    assert {key[0] for key in keys} == {
+        "tenant_ref",
+        "workspace_ref",
+    }
+
+
+# ============================================================
+# 14. Tool concurrency limiter
+# ============================================================
+
+def test_tool_concurrency_limiter_executes_request():
+    registry = make_registry()
+    interceptor = ToolInterceptor(registry)
+
+    limiter = ToolConcurrencyLimiter(
+        interceptor,
+        max_concurrent_by_tool={"add": 2},
+    )
+
+    result = limiter.execute(make_request())
+
+    assert result.success is True
+    assert result.output == {"result": 5}
+
+
+def test_tool_concurrency_limiter_rejects_invalid_limit():
+    registry = make_registry()
+    interceptor = ToolInterceptor(registry)
+
+    with pytest.raises(ValidationError):
+        ToolConcurrencyLimiter(
+            interceptor,
+            max_concurrent_by_tool={"add": 0},
+        )

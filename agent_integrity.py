@@ -3139,14 +3139,15 @@ class ToolInterceptor:
             self._records.append(record)
 
     
+    
     def execute(self, request, context=None):
         """
         Execute one tool call with explicit execution-phase tracking.
-
+    
         A handler invocation is conservatively considered capable
         of producing an external side effect.
         """
-
+    
         if isinstance(request, Mapping):
             request = ToolCallRequest(
                 tool_name=request.get("tool_name"),
@@ -3156,84 +3157,84 @@ class ToolInterceptor:
                 run_id=request.get("run_id"),
                 metadata=request.get("metadata"),
             )
-
+    
         if not isinstance(request, ToolCallRequest):
             raise ValidationError(
                 "execute() expects ToolCallRequest or mapping"
             )
-
+    
         started_at = utc_now()
         started_monotonic = time.monotonic()
-
+    
         with self._lock:
             if request.call_id in self._active_calls:
                 raise ExecutionError(
                     f"Duplicate active call ID: {request.call_id}"
                 )
             self._active_calls.add(request.call_id)
-
+    
         definition = None
         arguments = safe_copy(dict(request.arguments))
-
+    
         handler_started = False
         failure_phase = "pre_execution"
-
+    
         try:
             self._check_call_limit()
-
+    
             definition = self.registry.get(request.tool_name)
-
+    
             arguments = self._validate_arguments(
                 arguments,
                 definition,
             )
-
+    
             arguments = self._run_before_hooks(
                 request,
                 definition,
                 arguments,
             )
-
+    
             if context is not None:
                 cancellation = getattr(
                     context,
                     "cancellation",
                     None,
                 )
-
+    
                 if cancellation is not None:
                     cancelled = getattr(
                         cancellation,
                         "is_cancelled",
                         False,
                     )
-
+    
                     if callable(cancelled):
                         cancelled = cancelled()
-
+    
                     if cancelled:
                         raise ExecutionCancelled(
                             "Execution was cancelled before tool call"
                         )
-
+    
             # From this exact point onward, side effects are possible.
             handler_started = True
             failure_phase = "handler"
-
+    
             output = definition.handler(**arguments)
-
+    
             # Handler returned. Output processing and middleware can
             # still fail after an external side effect has occurred.
             failure_phase = "post_execution"
-
+    
             output = normalize_json(output)
-
+    
             output = self._run_after_hooks(
                 request,
                 definition,
                 output,
             )
-
+    
             record = self._make_record(
                 request=request,
                 status="success",
@@ -3249,9 +3250,9 @@ class ToolInterceptor:
                     "execution_may_have_committed": False,
                 },
             )
-
+    
             self._store_record(record)
-
+    
             return ToolCallResult(
                 success=True,
                 call_id=request.call_id,
@@ -3264,11 +3265,11 @@ class ToolInterceptor:
                 execution_may_have_committed=False,
                 retryable=False,
             )
-
+    
         except Exception as exc:
             original_error = exc
             replacement = None
-
+    
             if definition is not None:
                 try:
                     replacement = self._run_error_hooks(
@@ -3281,7 +3282,7 @@ class ToolInterceptor:
                         f"Tool failed: {exc}; error middleware failed: "
                         f"{hook_error}"
                     )
-
+    
             if replacement is not None:
                 record = self._make_record(
                     request=request,
@@ -3297,9 +3298,9 @@ class ToolInterceptor:
                         "execution_may_have_committed": handler_started,
                     },
                 )
-
+    
                 self._store_record(record)
-
+    
                 return ToolCallResult(
                     success=True,
                     call_id=request.call_id,
@@ -3308,18 +3309,18 @@ class ToolInterceptor:
                     duration_seconds=record.duration_seconds,
                     record=record,
                     handler_started=handler_started,
-                    failure_phase=None,
-                    execution_may_have_committed=False,
+                    failure_phase=failure_phase,
+                    execution_may_have_committed=handler_started,
                     retryable=False,
                 )
-
+    
             # A tool can only be explicitly retry-safe if its definition
             # exposes retry_safe=True. Default is always False.
             retryable = (
                 handler_started
                 and bool(getattr(definition, "retry_safe", False))
             )
-
+    
             record = self._make_record(
                 request=request,
                 status="failed",
@@ -3335,9 +3336,9 @@ class ToolInterceptor:
                     "retryable": retryable,
                 },
             )
-
+    
             self._store_record(record)
-
+    
             return ToolCallResult(
                 success=False,
                 call_id=request.call_id,
@@ -3350,10 +3351,11 @@ class ToolInterceptor:
                 execution_may_have_committed=handler_started,
                 retryable=retryable,
             )
-
+    
         finally:
             with self._lock:
                 self._active_calls.discard(request.call_id)
+
 
 
     def execute_or_raise(self, request, context=None):
@@ -5602,22 +5604,35 @@ class IdempotencyStore:
         try:
             output = operation()
 
-            # Enforce JSON-compatible output before committing the
-            # idempotency result.
-            stored_output = safe_copy(output)
+            # Validate JSON compatibility before committing.
+            # Both operations happen before changing the record.
+            stored_output = normalize_json(output)
+            output_fingerprint = json_fingerprint(stored_output)
+
+            # Prepare the returned result before committing state.
+            prepared_output = safe_copy(stored_output)
 
             with self._condition:
-                record = self._records[key]
+                record = self._records.get(key)
+
+                if record is None or record.get("status") != "running":
+                    raise IdempotencyError(
+                        f"Operation '{key}' lost its running state"
+                    )
+
+                # Commit only after all output validation succeeds.
                 record["status"] = "completed"
                 record["output"] = stored_output
+                record["output_fingerprint"] = output_fingerprint
                 record["error"] = None
                 record["finished_at"] = utc_timestamp()
+
                 self._condition.notify_all()
 
             return IdempotencyResult(
                 key=key,
                 status="completed",
-                output=safe_copy(stored_output),
+                output=prepared_output,
                 replayed=False,
                 fingerprint=fingerprint,
             )
@@ -5659,78 +5674,78 @@ class IdempotencyStore:
     ):
         """
         Resolve an uncertain operation after external reconciliation.
-    
+
         committed=True:
             External system confirms the operation committed.
             Store the confirmed output and mark completed.
-    
+
         committed=False:
             External system confirms no side effect occurred.
             Mark failed, allowing a controlled retry.
-    
+
         All validation and serialization are performed before
         mutating the stored record.
         """
-    
+
         require_non_empty_string(key, "idempotency key")
-    
+
         if not isinstance(committed, bool):
             raise ValidationError(
                 "committed must be a boolean"
             )
-    
+
         # Prepare output before touching stored state.
         stored_output = safe_copy(output) if committed else None
-    
+
         # Prepare fingerprint before touching stored state.
         output_fingerprint = (
             json_fingerprint(stored_output)
             if committed
             else None
         )
-    
+
         with self._condition:
-        
+
             record = self._records.get(key)
-    
+
             if record is None:
                 raise ValidationError(
                     f"Unknown idempotency key: {key}"
                 )
-    
+
             if record["status"] != "uncertain":
                 raise ValidationError(
                     "Only uncertain operations can be resolved"
                 )
-    
+
             # Read existing history without mutating the record.
             existing_history = record.get(
                 "resolution_history",
                 [],
             )
-    
+
             if not isinstance(existing_history, list):
                 raise IdempotencyError(
                     "Invalid resolution history"
                 )
-    
+
             # Prepare all new values before committing changes.
             previous_status = record["status"]
-    
+
             if committed:
                 resulting_status = "completed"
                 decision = "confirmed_committed"
             else:
                 resulting_status = "failed"
                 decision = "confirmed_not_committed"
-    
+
             resolved_at = utc_timestamp()
-    
+
             current_resolution_count = record.get(
                 "resolution_count",
                 0,
             )
-    
+
             if (
                 isinstance(current_resolution_count, bool)
                 or not isinstance(current_resolution_count, int)
@@ -5739,9 +5754,9 @@ class IdempotencyStore:
                 raise IdempotencyError(
                     "Invalid resolution count"
                 )
-    
+
             new_resolution_count = current_resolution_count + 1
-    
+
             history_entry = {
                 "decision": decision,
                 "previous_status": previous_status,
@@ -5749,19 +5764,19 @@ class IdempotencyStore:
                 "resolved_at": resolved_at,
                 "output_fingerprint": output_fingerprint,
             }
-    
+
             # Create a new history list instead of modifying
             # the existing list in-place.
             new_history = list(existing_history)
             new_history.append(history_entry)
-    
+
             # ------------------------------------------------
             # COMMIT: all potentially failing validation and
             # serialization work has completed.
             # ------------------------------------------------
-    
+
             updated_record = dict(record)
-    
+
             updated_record["output"] = stored_output
             updated_record["status"] = resulting_status
             updated_record["error"] = None
@@ -5769,14 +5784,14 @@ class IdempotencyStore:
             updated_record["last_resolution_at"] = resolved_at
             updated_record["resolution_count"] = new_resolution_count
             updated_record["resolution_history"] = new_history
-    
+
             # Prepare return value before replacing stored record.
             result = safe_copy(updated_record)
-    
+
             self._records[key] = updated_record
-    
+
             self._condition.notify_all()
-    
+
             return result
 
     def get(self, key: str):
@@ -7038,7 +7053,11 @@ class ConcurrentExecutionRunner:
                 self._get_report_field(
                     report,
                     "execution_may_have_committed",
-                    False,
+                    self._get_report_field(
+                        report,
+                        "uncertain",
+                        False,
+                    ),
                 )
             )
 
@@ -8245,3 +8264,4 @@ class ToolConcurrencyLimiter:
                     for tool_name, entry in self._entries.items()
                 },
             }
+
