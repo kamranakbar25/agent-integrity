@@ -9334,6 +9334,304 @@ class LangGraphAdapter(AgentAdapter):
 
 
 
+class CrewAIAdapter(AgentAdapter):
+    """Observe CrewAI tool calls through its native event bus."""
+
+    def __init__(self, version=None):
+        try:
+            import crewai
+            from crewai.events.event_bus import crewai_event_bus
+            from crewai.events.types.tool_usage_events import (
+                ToolUsageStartedEvent,
+                ToolUsageFinishedEvent,
+                ToolUsageErrorEvent,
+            )
+        except ImportError as exc:
+            raise ConfigurationError(
+                "CrewAI is optional. Install with 'pip install -e .[crewai]'."
+            ) from exc
+        super().__init__(
+            framework='crewai',
+            version=version or getattr(crewai, '__version__', None),
+        )
+        self._bus = crewai_event_bus
+        self._lock = threading.RLock()
+        self._run_lock = threading.RLock()
+        self._collector = None
+        self._active_ids = set()
+        self._pending = defaultdict(deque)
+        self._bus.on(ToolUsageStartedEvent)(self._on_start)
+        self._bus.on(ToolUsageFinishedEvent)(self._on_finish)
+        self._bus.on(ToolUsageErrorEvent)(self._on_error)
+
+    @staticmethod
+    def _args(value):
+        if isinstance(value, Mapping):
+            return normalize_json(dict(value))
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except (TypeError, ValueError):
+                return {'raw_arguments': value}
+            return normalize_json(dict(value)) if isinstance(value, Mapping) else normalize_json({'input': value})
+        return {}
+
+    @staticmethod
+    def _key(name, args):
+        return name, canonical_json(args)
+
+    @staticmethod
+    def _time(value):
+        return value.isoformat() if hasattr(value, 'isoformat') else (str(value) if value is not None else utc_timestamp())
+
+    def _matches(self, event):
+        with self._lock:
+            if self._collector is None:
+                return False
+            active = set(self._active_ids)
+        values = (
+            getattr(event, 'agent_key', None),
+            getattr(event, 'agent_role', None),
+            getattr(event, 'agent_id', None),
+            getattr(event, 'task_id', None),
+        )
+        return any(v is not None and str(v) in active for v in values)
+
+    def _on_start(self, source, event):
+        if not self._matches(event):
+            return
+        name = getattr(event, 'tool_name', None)
+        validate_identifier(name, 'tool_name')
+        args = self._args(getattr(event, 'tool_args', {}))
+        key = self._key(name, args)
+        with self._lock:
+            collector = self._collector
+        if collector is None:
+            return
+        collector.reserve_slot()
+        call_id = str(getattr(event, 'event_id', None) or new_id('crewai_call'))
+        try:
+            validate_identifier(call_id, 'call_id')
+        except ValidationError:
+            call_id = new_id('crewai_call')
+        pending = {
+            'tool_name': name,
+            'arguments': args,
+            'call_id': call_id,
+            'started_at': self._time(getattr(event, 'started_at', None)),
+            'metadata': {
+                'source': 'crewai',
+                'observation': 'tool_usage_started_event',
+                'agent_key': getattr(event, 'agent_key', None),
+                'agent_role': getattr(event, 'agent_role', None),
+                'task_id': str(getattr(event, 'task_id', '')) or None,
+            },
+        }
+        with self._lock:
+            self._pending[key].append(pending)
+
+    def _pop(self, event):
+        if not self._matches(event):
+            return None
+        name = getattr(event, 'tool_name', None)
+        if not isinstance(name, str) or not name:
+            return None
+        try:
+            key = self._key(name, self._args(getattr(event, 'tool_args', {})))
+        except Exception:
+            return None
+        with self._lock:
+            queue = self._pending.get(key)
+            if not queue:
+                return None
+            item = queue.popleft()
+            if not queue:
+                self._pending.pop(key, None)
+            return item
+
+    def _record(self, pending, event, error=None):
+        if pending is None:
+            return
+        metadata = dict(pending['metadata'])
+        metadata['observation'] = 'tool_usage_error_event' if error is not None else 'tool_usage_finished_event'
+        output = getattr(event, 'output', None) if event is not None else None
+        try:
+            output = normalize_json(output) if output is not None else None
+        except Exception:
+            output = None
+            metadata['output_capture_error'] = type(getattr(event, 'output', None)).__name__
+        if error is not None and not isinstance(error, str):
+            error = f'{type(error).__name__}: {error}'
+        with self._lock:
+            collector = self._collector
+        if collector is None:
+            return
+        try:
+            collector.record_tool_call(
+                pending['tool_name'], pending['arguments'],
+                call_id=pending['call_id'], output=output, error=error,
+                started_at=pending['started_at'],
+                finished_at=self._time(getattr(event, 'finished_at', None) if event is not None else None),
+                metadata=metadata, _reserved=True,
+            )
+        except Exception:
+            collector.release_slot()
+            raise
+
+    def _on_finish(self, source, event):
+        pending = self._pop(event)
+        self._record(pending, event, getattr(event, 'failure', None))
+
+    def _on_error(self, source, event):
+        pending = self._pop(event)
+        self._record(pending, event, getattr(event, 'error', 'CrewAI tool failed'))
+
+    def _close_pending(self):
+        with self._lock:
+            collector = self._collector
+            pending = [item for queue in self._pending.values() for item in queue]
+            self._pending.clear()
+        if collector is None:
+            return
+        for item in pending:
+            metadata = dict(item['metadata'])
+            metadata['observation'] = 'missing_terminal_callback'
+            try:
+                collector.record_tool_call(
+                    item['tool_name'], item['arguments'], call_id=item['call_id'],
+                    error='CrewAI execution ended without a terminal tool event.',
+                    started_at=item['started_at'], finished_at=utc_timestamp(),
+                    metadata=metadata, _reserved=True,
+                )
+            except Exception:
+                collector.release_slot()
+                raise
+
+    def run(self, agent, input, *, context=None, events):
+        kickoff = getattr(agent, 'kickoff', None)
+        if not callable(kickoff):
+            raise ConfigurationError('CrewAIAdapter requires a Crew object with kickoff().')
+        if context is not None:
+            raise ConfigurationError('CrewAIAdapter does not support a separate context argument.')
+        if not isinstance(input, Mapping):
+            raise ValidationError('CrewAI kickoff input must be a mapping.')
+        active = set()
+        for item in getattr(agent, 'agents', ()) or ():
+            for attr in ('key', 'role', 'id'):
+                value = getattr(item, attr, None)
+                if value is not None:
+                    active.add(str(value))
+        for item in getattr(agent, 'tasks', ()) or ():
+            value = getattr(item, 'id', None)
+            if value is not None:
+                active.add(str(value))
+        with self._run_lock:
+            with self._lock:
+                self._collector = events
+                self._active_ids = active
+            try:
+                result = kickoff(inputs=dict(input))
+            finally:
+                flush = getattr(self._bus, 'flush', None)
+                if callable(flush):
+                    try:
+                        flush()
+                    except Exception:
+                        pass
+                try:
+                    self._close_pending()
+                finally:
+                    with self._lock:
+                        self._collector = None
+                        self._active_ids = set()
+        if hasattr(result, 'raw'):
+            return result.raw
+        dump = getattr(result, 'model_dump', None)
+        if callable(dump):
+            try:
+                return dump(mode='json')
+            except TypeError:
+                return dump()
+        convert = getattr(result, 'to_dict', None)
+        return convert() if callable(convert) else result
+
+
+class MCPClientAdapter:
+    """Record MCP Client/ClientSession call_tool requests and responses."""
+
+    def __init__(self, client, *, events=None):
+        if not callable(getattr(client, 'call_tool', None)):
+            raise ConfigurationError('MCPClientAdapter requires a client with call_tool().')
+        events = AgentEventCollector() if events is None else events
+        if not isinstance(events, AgentEventCollector):
+            raise ConfigurationError('events must be an AgentEventCollector.')
+        self.client = client
+        self.events = events
+        self.framework = 'mcp'
+
+    @staticmethod
+    def _snapshot(result):
+        if isinstance(result, Mapping):
+            return normalize_json(dict(result))
+        for name in ('model_dump', 'to_dict', 'dict'):
+            method = getattr(result, name, None)
+            if callable(method):
+                try:
+                    value = method(mode='json')
+                except TypeError:
+                    value = method()
+                return normalize_json(value)
+        try:
+            return normalize_json(vars(result))
+        except Exception:
+            return {'type': type(result).__name__, 'value': str(result)}
+
+    async def call_tool(self, name, arguments=None, **kwargs):
+        validate_identifier(name, 'tool_name')
+        if arguments is None:
+            arguments = {}
+        if not isinstance(arguments, Mapping):
+            raise ValidationError('MCP tool arguments must be a mapping.')
+        args = normalize_json(dict(arguments))
+        call_id = new_id('mcp_call')
+        started = utc_timestamp()
+        self.events.reserve_slot()
+        try:
+            result = await self.client.call_tool(name, args, **kwargs)
+        except BaseException as exc:
+            try:
+                self.events.record_tool_call(
+                    name, args, call_id=call_id,
+                    error=f'{type(exc).__name__}: {exc}',
+                    started_at=started, finished_at=utc_timestamp(),
+                    metadata={'source': 'mcp', 'observation': 'call_tool_exception'},
+                    _reserved=True,
+                )
+            except Exception:
+                self.events.release_slot()
+            raise
+        try:
+            snapshot = self._snapshot(result)
+            is_error = bool(getattr(result, 'isError', getattr(result, 'is_error', False)))
+            texts = [str(item.text) for item in (getattr(result, 'content', ()) or ()) if getattr(item, 'text', None)]
+            error = ('MCP server returned isError=true' + (': ' + '; '.join(texts) if texts else '')) if is_error else None
+            self.events.record_tool_call(
+                name, args, call_id=call_id, output=snapshot, error=error,
+                started_at=started, finished_at=utc_timestamp(),
+                metadata={'source': 'mcp', 'observation': 'call_tool_result', 'is_error': is_error},
+                _reserved=True,
+            )
+        except Exception:
+            self.events.release_slot()
+            raise
+        return result
+
+    def __getattr__(self, name):
+        if name == 'client':
+            raise AttributeError(name)
+        return getattr(self.client, name)
+
+
 class CallableAgentAdapter(AgentAdapter):
     """Adapter for a normal Python callable: agent(input) -> output."""
 

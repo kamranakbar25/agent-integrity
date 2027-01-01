@@ -1951,40 +1951,51 @@ def test_openai_agents_adapter_captures_multiple_tool_calls():
     assert events["call-101"].output == "account:A-101:active"
     assert events["call-202"].output == "account:A-202:active"
 
-def test_openai_agents_adapter_captures_default_tool_failure():
-    from agents import Agent, function_tool
-    from agents.testing import ScriptedModel, function_call, assistant_message
+def test_openai_agents_adapter_classifies_default_tool_failure_result(monkeypatch):
+    """Test SDK default-error classification without private SDK test helpers."""
+    import asyncio
+    import sys
+    import types
+
     from agent_integrity import AgentAdapterRunner, OpenAIAgentsAdapter
 
-    @function_tool
-    def failing_tool(account_id: str) -> str:
-        raise RuntimeError("Simulated account service failure")
+    class FakeRunHooks:
+        pass
 
-    model = ScriptedModel([
-        [function_call(
-            "failing_tool",
-            {"account_id": "A-101"},
-            call_id="failure-101",
-        )],
-        [assistant_message("The tool failed.")],
-    ])
+    class FakeRunner:
+        @staticmethod
+        def run_sync(agent, input, *, context=None, hooks=None, **kwargs):
+            tool_context = types.SimpleNamespace(
+                tool_call_id="failure-101",
+                tool_name="failing_tool",
+                tool_arguments='{"account_id": "A-101"}',
+            )
+            tool = types.SimpleNamespace(name="failing_tool")
 
-    agent = Agent(
-        name="FailureIntegrationTestAgent",
-        instructions="Call failing_tool once.",
-        tools=[failing_tool],
-        model=model,
-    )
+            asyncio.run(hooks.on_tool_start(tool_context, agent, tool))
+            # This is the generic result emitted by the SDK's default
+            # tool-error handler when it suppresses the original exception.
+            asyncio.run(hooks.on_tool_end(
+                tool_context,
+                agent,
+                tool,
+                "An error occurred while running the tool.",
+            ))
+            return types.SimpleNamespace(final_output="The tool failed.")
+
+    fake_agents = types.ModuleType("agents")
+    fake_agents.Runner = FakeRunner
+    fake_agents.RunHooks = FakeRunHooks
+    monkeypatch.setitem(sys.modules, "agents", fake_agents)
 
     result = AgentAdapterRunner().execute(
         OpenAIAgentsAdapter(),
-        agent,
+        object(),
         "Check account A-101.",
     )
 
     assert result.success is True
     assert len(result.tool_calls) == 1
-
     event = result.tool_calls[0]
     assert event.call_id == "failure-101"
     assert event.tool_name == "failing_tool"
@@ -1993,7 +2004,6 @@ def test_openai_agents_adapter_captures_default_tool_failure():
     assert event.error is not None
     assert "execution failure" in event.error
     assert event.metadata["failure_handler"] == "openai_agents_default"
-
 
 
 def test_langgraph_adapter_captures_tool_call():
@@ -2426,3 +2436,125 @@ def test_openai_agents_adapter_closes_pending_tool_call_without_terminal_hook(
     assert event.metadata["observation"] == "missing_terminal_callback"
     assert event.finished_at is not None
 
+# Phase 2 CrewAI and MCP integration tests
+
+def _fake_crewai(monkeypatch):
+    import sys, types
+    bus_mod = types.ModuleType('crewai.events.event_bus')
+    types_mod = types.ModuleType('crewai.events.types.tool_usage_events')
+    crew_mod = types.ModuleType('crewai')
+    events_mod = types.ModuleType('crewai.events')
+    types_pkg = types.ModuleType('crewai.events.types')
+    class Started: pass
+    class Finished: pass
+    class Failed: pass
+    class Bus:
+        def __init__(self): self.handlers = {}
+        def on(self, cls):
+            def add(fn): self.handlers.setdefault(cls, []).append(fn); return fn
+            return add
+        def emit(self, event):
+            for cls, fns in tuple(self.handlers.items()):
+                if isinstance(event, cls):
+                    for fn in tuple(fns): fn(self, event)
+        def flush(self): pass
+    bus = Bus()
+    bus_mod.crewai_event_bus = bus
+    types_mod.ToolUsageStartedEvent = Started
+    types_mod.ToolUsageFinishedEvent = Finished
+    types_mod.ToolUsageErrorEvent = Failed
+    crew_mod.__version__ = '1.15.0'; crew_mod.__path__ = []
+    events_mod.__path__ = []; types_pkg.__path__ = []
+    for name, mod in {
+        'crewai': crew_mod, 'crewai.events': events_mod,
+        'crewai.events.event_bus': bus_mod, 'crewai.events.types': types_pkg,
+        'crewai.events.types.tool_usage_events': types_mod,
+    }.items(): monkeypatch.setitem(sys.modules, name, mod)
+    return bus, Started, Finished, Failed
+
+
+def _fake_event(cls, **extra):
+    from types import SimpleNamespace
+    values = dict(tool_name='lookup', tool_args={'id': 'X-1'},
+                  agent_key='agent-x', agent_role='Researcher',
+                  task_id='task-x', event_id='call-x')
+    values.update(extra)
+    return type('Event', (cls,), values)()
+
+
+def test_crewai_adapter_captures_tool_success(monkeypatch):
+    from agent_integrity import AgentAdapterRunner, CrewAIAdapter
+    bus, Started, Finished, Failed = _fake_crewai(monkeypatch)
+    class Crew:
+        agents = [type('A', (), {'key': 'agent-x', 'role': 'Researcher', 'id': 'a'})()]
+        tasks = [type('T', (), {'id': 'task-x'})()]
+        def kickoff(self, *, inputs):
+            bus.emit(_fake_event(Started))
+            bus.emit(_fake_event(Finished, output={'ok': True}))
+            return type('Output', (), {'raw': 'complete'})()
+    result = AgentAdapterRunner().execute(CrewAIAdapter(), Crew(), {'task': 'x'})
+    assert result.success and result.output == 'complete'
+    assert len(result.tool_calls) == 1
+    assert result.tool_calls[0].output == {'ok': True}
+    assert result.tool_calls[0].metadata['source'] == 'crewai'
+
+
+def test_crewai_adapter_captures_tool_error_and_closes_pending(monkeypatch):
+    from agent_integrity import AgentAdapterRunner, CrewAIAdapter
+    bus, Started, Finished, Failed = _fake_crewai(monkeypatch)
+    class Crew:
+        agents = [type('A', (), {'key': 'agent-x', 'role': 'Researcher'})()]
+        tasks = [type('T', (), {'id': 'task-x'})()]
+        def kickoff(self, *, inputs):
+            bus.emit(_fake_event(Started))
+            bus.emit(_fake_event(Failed, error=RuntimeError('tool broke')))
+            bus.emit(_fake_event(Started, event_id='pending-call'))
+            return 'done'
+    result = AgentAdapterRunner().execute(CrewAIAdapter(), Crew(), {'task': 'x'})
+    assert result.success and len(result.tool_calls) == 2
+    assert 'tool broke' in result.tool_calls[0].error
+    assert result.tool_calls[1].metadata['observation'] == 'missing_terminal_callback'
+
+
+def test_mcp_client_adapter_records_success_protocol_error_and_exception():
+    import asyncio
+    from types import SimpleNamespace
+    from agent_integrity import AgentEventCollector, MCPClientAdapter
+    class Result:
+        def __init__(self, is_error=False):
+            self.isError = is_error
+            self.content = [SimpleNamespace(text='denied')] if is_error else []
+        def model_dump(self, mode='json'):
+            return {'isError': self.isError}
+    class Client:
+        async def call_tool(self, name, args, **kwargs):
+            if name == 'raise': raise RuntimeError('transport down')
+            return Result(name == 'deny')
+    events = AgentEventCollector()
+    adapter = MCPClientAdapter(Client(), events=events)
+    asyncio.run(adapter.call_tool('ok', {'id': '1'}))
+    asyncio.run(adapter.call_tool('deny', {}))
+    import pytest
+    with pytest.raises(RuntimeError, match='transport down'):
+        asyncio.run(adapter.call_tool('raise', {}))
+    recorded = events.snapshot()
+    assert len(recorded) == 3
+    assert recorded[0].error is None
+    assert 'denied' in recorded[1].error
+    assert 'transport down' in recorded[2].error
+    assert events._reserved_events == 0
+
+
+def test_mcp_client_adapter_reserves_capacity_before_side_effect():
+    import asyncio, pytest
+    from agent_integrity import AgentEventCollector, ExecutionLimitExceeded, MCPClientAdapter
+    called = []
+    class Client:
+        async def call_tool(self, name, args, **kwargs):
+            called.append(name); return {'ok': True}
+    collector = AgentEventCollector(maximum_events=1)
+    collector.reserve_slot()
+    with pytest.raises(ExecutionLimitExceeded):
+        asyncio.run(MCPClientAdapter(Client(), events=collector).call_tool('blocked', {}))
+    assert called == []
+    collector.release_slot()
