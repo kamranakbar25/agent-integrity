@@ -2257,3 +2257,172 @@ def test_langgraph_adapter_closes_pending_tool_calls_on_failure():
     assert event.metadata["observation"] == "missing_terminal_callback"
     assert event.finished_at is not None
 
+
+
+def test_tool_recorder_releases_reservation_when_success_recording_fails(
+    monkeypatch,
+):
+    from agent_integrity import AgentEventCollector, AgentToolCallRecorder
+
+    collector = AgentEventCollector(maximum_events=1)
+    recorder = AgentToolCallRecorder(collector)
+    executed = []
+
+    def fail_recording(*args, **kwargs):
+        raise OSError("Evidence storage unavailable")
+
+    monkeypatch.setattr(collector, "record_tool_call", fail_recording)
+
+    with pytest.raises(OSError, match="Evidence storage unavailable"):
+        recorder.invoke(
+            "write_record",
+            {"record_id": "R-1"},
+            lambda record_id: executed.append(record_id) or {"ok": True},
+        )
+
+    assert executed == ["R-1"]
+    assert len(collector) == 0
+    assert collector._reserved_events == 0
+
+    # Capacity must be usable again after the recording failure.
+    collector.reserve_slot()
+    collector.release_slot()
+
+
+
+def test_tool_recorder_preserves_original_tool_exception_when_recording_fails(
+    monkeypatch,
+):
+    from agent_integrity import AgentEventCollector, AgentToolCallRecorder
+
+    collector = AgentEventCollector(maximum_events=1)
+    recorder = AgentToolCallRecorder(collector)
+    original_error = RuntimeError("Original tool failure")
+
+    def failing_tool():
+        raise original_error
+
+    def fail_recording(*args, **kwargs):
+        raise OSError("Evidence storage unavailable")
+
+    monkeypatch.setattr(collector, "record_tool_call", fail_recording)
+
+    with pytest.raises(RuntimeError) as captured:
+        recorder.invoke("unstable_tool", {}, failing_tool)
+
+    assert captured.value is original_error
+    assert len(collector) == 0
+    assert collector._reserved_events == 0
+
+    collector.reserve_slot()
+    collector.release_slot()
+
+
+
+def test_collector_reserved_slot_is_consumed_exactly_once():
+    from agent_integrity import AgentEventCollector
+
+    collector = AgentEventCollector(maximum_events=1)
+
+    collector.reserve_slot()
+
+    with pytest.raises(ExecutionLimitExceeded):
+        collector.reserve_slot()
+
+    event = collector.record_tool_call(
+        "reserved_tool",
+        {"value": 1},
+        output={"ok": True},
+        _reserved=True,
+    )
+
+    assert len(collector) == 1
+    assert collector.snapshot()[0] is event
+    assert collector._reserved_events == 0
+
+    with pytest.raises(ConfigurationError, match="No reserved event slot"):
+        collector.record_tool_call(
+            "unreserved_tool",
+            {},
+            _reserved=True,
+        )
+
+
+
+def test_collector_invalid_event_does_not_consume_reserved_slot():
+    from agent_integrity import AgentEventCollector
+
+    collector = AgentEventCollector(maximum_events=1)
+    collector.reserve_slot()
+
+    with pytest.raises(ValidationError):
+        collector.record_tool_call(
+            "invalid_tool",
+            ["not", "a", "mapping"],
+            _reserved=True,
+        )
+
+    assert len(collector) == 0
+    assert collector._reserved_events == 1
+
+    # The original reservation must still be releasable.
+    collector.release_slot()
+    assert collector._reserved_events == 0
+
+
+
+def test_openai_agents_adapter_closes_pending_tool_call_without_terminal_hook(
+    monkeypatch,
+):
+    import sys
+    import types
+
+    from agent_integrity import AgentAdapterRunner, OpenAIAgentsAdapter
+
+    class FakeRunHooks:
+        pass
+
+    class FakeRunner:
+        @staticmethod
+        def run_sync(agent, input, *, context=None, hooks=None, **kwargs):
+            tool_context = types.SimpleNamespace(
+                tool_call_id="interrupted-call-1",
+                tool_name="transfer_funds",
+                tool_arguments='{"amount": 500}',
+            )
+            tool = types.SimpleNamespace(name="transfer_funds")
+
+            import asyncio
+            asyncio.run(
+                hooks.on_tool_start(tool_context, agent, tool)
+            )
+
+            # Simulate SDK execution ending without on_tool_end.
+            return types.SimpleNamespace(
+                final_output="Execution interrupted"
+            )
+
+    fake_agents = types.ModuleType("agents")
+    fake_agents.Runner = FakeRunner
+    fake_agents.RunHooks = FakeRunHooks
+    monkeypatch.setitem(sys.modules, "agents", fake_agents)
+
+    result = AgentAdapterRunner().execute(
+        OpenAIAgentsAdapter(),
+        object(),
+        "Transfer funds",
+    )
+
+    assert result.success is True
+    assert len(result.tool_calls) == 1
+
+    event = result.tool_calls[0]
+    assert event.tool_name == "transfer_funds"
+    assert event.arguments == {"amount": 500}
+    assert event.call_id == "interrupted-call-1"
+    assert event.output is None
+    assert event.error is not None
+    assert "without a terminal callback" in event.error
+    assert event.metadata["observation"] == "missing_terminal_callback"
+    assert event.finished_at is not None
+

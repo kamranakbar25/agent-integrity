@@ -9016,6 +9016,32 @@ class OpenAIAgentsAdapter(AgentAdapter):
                     events.release_slot()
                     raise
 
+            def close_pending(self):
+                with self._lock:
+                    pending_calls = list(self._pending.values())
+                    self._pending.clear()
+
+                for pending in pending_calls:
+                    try:
+                        events.record_tool_call(
+                            pending["tool_name"],
+                            pending["arguments"],
+                            call_id=pending["call_id"],
+                            output=None,
+                            error=(
+                                "Tool execution ended without a terminal callback."
+                            ),
+                            started_at=pending["started_at"],
+                            finished_at=utc_timestamp(),
+                            metadata={
+                                "source": "openai_agents",
+                                "observation": "missing_terminal_callback",
+                            },
+                            _reserved=True,
+                        )
+                    except Exception:
+                        events.release_slot()
+
         hooks = IntegrityRunHooks()
 
         kwargs = {
@@ -9029,11 +9055,14 @@ class OpenAIAgentsAdapter(AgentAdapter):
         if self.run_config is not None:
             kwargs["run_config"] = self.run_config
 
-        result = self._runner.run_sync(
-            agent,
-            input,
-            **kwargs,
-        )
+        try:
+            result = self._runner.run_sync(
+                agent,
+                input,
+                **kwargs,
+            )
+        finally:
+            hooks.close_pending()
 
         return getattr(result, "final_output", result)
 
