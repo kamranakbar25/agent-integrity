@@ -2310,6 +2310,7 @@ class ToolInterceptor:
         max_calls=100,
         middleware=None,
         strict=True,
+        action_guard=None,
     ):
         if not isinstance(registry, ToolRegistry):
             raise ConfigurationError(
@@ -2327,7 +2328,16 @@ class ToolInterceptor:
             raise ConfigurationError("strict must be a boolean")
         self.registry = registry
         self.max_calls = max_calls
+        if (
+            action_guard is not None
+            and not isinstance(action_guard, ActionIntegrityGuard)
+        ):
+            raise ConfigurationError(
+                "action_guard must be an ActionIntegrityGuard or None"
+            )
+
         self.strict = strict
+        self.action_guard = action_guard
         self._middleware = list(middleware or ())
         self._records = []
         self._lock = threading.RLock()
@@ -2540,9 +2550,52 @@ class ToolInterceptor:
                             "Execution was cancelled before tool call"
                         )
             # From this exact point onward, side effects are possible.
-            handler_started = True
-            failure_phase = "handler"
-            output = definition.handler(**arguments)
+            if self.action_guard is None:
+                handler_started = True
+                failure_phase = "handler"
+                output = definition.handler(**arguments)
+            else:
+                meta = dict(request.metadata or {})
+                roles = meta.get("principal_roles", ())
+                if isinstance(roles, list):
+                    roles = tuple(roles)
+
+                action_meta = {
+                    k: v for k, v in meta.items()
+                    if k not in {
+                        "principal_id", "principal_roles",
+                        "principal_attributes", "approval_token",
+                        "resource",
+                    }
+                }
+
+                action_request = ActionRequest(
+                    tool_name=request.tool_name,
+                    arguments=arguments,
+                    principal=Principal(
+                        meta.get("principal_id", "anonymous"),
+                        roles=roles,
+                        attributes=meta.get("principal_attributes", {}),
+                    ),
+                    resource=meta.get("resource"),
+                    action_id=request.call_id,
+                    metadata=action_meta,
+                )
+
+                failure_phase = "authorization"
+
+                def invoke_guarded_handler(**handler_arguments):
+                    nonlocal handler_started, failure_phase
+                    handler_started = True
+                    failure_phase = "handler"
+                    return definition.handler(**handler_arguments)
+
+                output = self.action_guard.execute(
+                    action_request,
+                    invoke_guarded_handler,
+                    approval_token=meta.get("approval_token"),
+                    handler_kwargs=arguments,
+                )
             # Handler returned. Output processing and middleware can
             # still fail after an external side effect has occurred.
             failure_phase = "post_execution"
