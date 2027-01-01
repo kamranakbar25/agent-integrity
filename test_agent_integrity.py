@@ -7495,3 +7495,159 @@ def test_phase8_bundle_verifier_binds_metadata_and_bundle_id_to_ledger():
     document = _phase8_bundle().to_dict()
     document["bundle_id"] = "forged-id"
     assert verify_evidence_bundle(document) is False
+
+
+# ============================================================================
+# PHASE 9: CI/CD AND RELEASE GATE
+# ============================================================================
+
+from agent_integrity import (
+    JUnitTestSummary,
+    ReleaseGateError,
+    ReleaseGatePolicy,
+    evaluate_release_gate,
+    load_release_gate_baseline,
+    parse_junit_xml,
+    write_release_gate_baseline,
+)
+
+
+def _phase9_junit(path, cases):
+    body = "".join(
+        f'<testcase classname="tests" name="case-{i}" time="{duration}">{outcome}</testcase>'
+        for i, (duration, outcome) in enumerate(cases)
+    )
+    path.write_text(f'<testsuite name="pytest">{body}</testsuite>', encoding="utf-8")
+    return path
+
+
+def test_phase9_junit_parser_counts_test_outcomes_and_duration(tmp_path):
+    path = _phase9_junit(tmp_path / "results.xml", [
+        ("0.2", ""), ("0.3", "<failure message=\"bad\"/>"),
+        ("0.1", "<error message=\"broken\"/>"), ("0.4", "<skipped/>")
+    ])
+    summary = parse_junit_xml(path)
+    assert summary.to_dict() == {
+        "tests": 4, "passed": 1, "failures": 1, "errors": 1,
+        "skipped": 1, "duration_seconds": 1.0,
+    }
+
+
+def test_phase9_junit_parser_supports_testsuites_root(tmp_path):
+    path = tmp_path / "results.xml"
+    path.write_text('<testsuites><testsuite><testcase name="a" time="0.25"/></testsuite><testsuite><testcase name="b"/></testsuite></testsuites>', encoding="utf-8")
+    summary = parse_junit_xml(path)
+    assert summary.tests == 2
+    assert summary.passed == 2
+
+
+@pytest.mark.parametrize("xml", [
+    "<not-junit/>", "<testsuite/>", "<!DOCTYPE x [<!ENTITY e SYSTEM 'file:///etc/passwd'>]><testsuite><testcase name='x'/></testsuite>",
+])
+def test_phase9_junit_parser_rejects_invalid_or_unsafe_reports(tmp_path, xml):
+    path = tmp_path / "bad.xml"
+    path.write_text(xml, encoding="utf-8")
+    with pytest.raises(ReleaseGateError):
+        parse_junit_xml(path)
+
+
+def test_phase9_junit_parser_rejects_invalid_duration(tmp_path):
+    path = tmp_path / "bad-time.xml"
+    path.write_text('<testsuite><testcase name="x" time="nan"/></testsuite>', encoding="utf-8")
+    with pytest.raises(ReleaseGateError, match="finite"):
+        parse_junit_xml(path)
+
+
+def test_phase9_summary_validates_counts_and_finite_duration():
+    with pytest.raises(ValidationError):
+        JUnitTestSummary(tests=1, failures=1, errors=1, skipped=0, duration_seconds=0)
+    with pytest.raises(ValidationError):
+        JUnitTestSummary(tests=1, failures=0, errors=0, skipped=0, duration_seconds=float("inf"))
+
+
+def test_phase9_release_gate_passes_clean_run():
+    summary = JUnitTestSummary(100, 0, 0, 0, 5.5)
+    result = evaluate_release_gate(summary)
+    assert result.passed is True
+    assert result.to_dict()["decision"] == "pass"
+
+
+def test_phase9_release_gate_fails_failures_errors_and_minimum_tests():
+    summary = JUnitTestSummary(5, 1, 1, 0, 1.0)
+    result = evaluate_release_gate(summary, ReleaseGatePolicy(max_failures=0, max_errors=0, min_tests=10))
+    assert result.passed is False
+    assert {item["name"] for item in result.checks if not item["passed"]} == {
+        "minimum_tests", "maximum_failures", "maximum_errors"
+    }
+
+
+def test_phase9_release_gate_enforces_skipped_and_duration_thresholds():
+    summary = JUnitTestSummary(10, 0, 0, 2, 4.0)
+    result = evaluate_release_gate(summary, ReleaseGatePolicy(max_skipped=1, max_duration_seconds=3.0))
+    assert result.passed is False
+    assert [item["name"] for item in result.checks if not item["passed"]] == ["maximum_skipped", "maximum_duration"]
+
+
+def test_phase9_baseline_round_trip_is_atomic_and_strict(tmp_path):
+    summary = JUnitTestSummary(20, 0, 0, 1, 2.5)
+    path = write_release_gate_baseline(summary, tmp_path / "nested" / "baseline.json")
+    assert load_release_gate_baseline(path) == summary
+    assert list(path.parent.glob("*.tmp")) == []
+
+
+def test_phase9_baseline_rejects_forged_passed_count_and_unknown_fields(tmp_path):
+    path = tmp_path / "baseline.json"
+    path.write_text(json.dumps({"schema_version": 1, "summary": {
+        "tests": 2, "passed": 99, "failures": 0, "errors": 0,
+        "skipped": 0, "duration_seconds": 1.0
+    }}), encoding="utf-8")
+    with pytest.raises(ReleaseGateError, match="passed count"):
+        load_release_gate_baseline(path)
+    path.write_text(json.dumps({"schema_version": 1, "summary": {}, "extra": True}), encoding="utf-8")
+    with pytest.raises(ReleaseGateError, match="exactly"):
+        load_release_gate_baseline(path)
+
+
+def test_phase9_baseline_comparison_detects_regressions():
+    baseline = JUnitTestSummary(100, 0, 0, 1, 5.0)
+    current = JUnitTestSummary(98, 1, 0, 2, 6.0)
+    result = evaluate_release_gate(current, ReleaseGatePolicy(), baseline=baseline)
+    failed = {item["name"] for item in result.checks if not item["passed"]}
+    assert result.passed is False
+    assert {"baseline_test_count", "maximum_failures", "baseline_failures", "baseline_skipped"} <= failed
+
+
+def test_phase9_baseline_comparison_can_be_disabled():
+    baseline = JUnitTestSummary(100, 0, 0, 0, 1.0)
+    current = JUnitTestSummary(90, 0, 0, 0, 1.0)
+    result = evaluate_release_gate(current, ReleaseGatePolicy(compare_baseline=False), baseline=baseline)
+    assert result.passed is True
+
+
+def test_phase9_cli_creates_baseline_and_pass_report(tmp_path, capsys):
+    junit = _phase9_junit(tmp_path / "results.xml", [("0.1", ""), ("0.2", "")])
+    baseline = tmp_path / "baseline.json"
+    report = tmp_path / "release-report.json"
+    assert agent_integrity_main(["release-gate", "baseline", "--junit", str(junit), "--output", str(baseline)]) == 0
+    assert "BASELINE_CREATED" in capsys.readouterr().out
+    assert agent_integrity_main(["release-gate", "evaluate", "--junit", str(junit), "--output", str(report), "--baseline", str(baseline)]) == 0
+    output = json.loads(report.read_text(encoding="utf-8"))
+    assert output["decision"] == "pass"
+    assert output["summary"]["tests"] == 2
+
+
+def test_phase9_cli_returns_failure_exit_code_and_writes_report(tmp_path, capsys):
+    junit = _phase9_junit(tmp_path / "results.xml", [("0.1", "<failure/>"), ("0.2", "")])
+    report = tmp_path / "release-report.json"
+    code = agent_integrity_main(["release-gate", "evaluate", "--junit", str(junit), "--output", str(report)])
+    assert code == 1
+    assert "RELEASE_GATE_FAIL" in capsys.readouterr().out
+    assert json.loads(report.read_text(encoding="utf-8"))["passed"] is False
+
+
+def test_phase9_cli_invalid_report_returns_configuration_error_code(tmp_path, capsys):
+    junit = tmp_path / "missing.xml"
+    report = tmp_path / "report.json"
+    assert agent_integrity_main(["release-gate", "evaluate", "--junit", str(junit), "--output", str(report)]) == 2
+    assert "ERROR:" in capsys.readouterr().out
+    assert not report.exists()

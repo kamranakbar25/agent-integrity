@@ -10855,6 +10855,21 @@ def _build_cli_parser():
     export_parser = evidence_sub.add_parser("export", help="Validate and re-export a bundle as JSON")
     export_parser.add_argument("path")
     export_parser.add_argument("--output", "-o", required=True)
+    gate_parser = sub.add_parser("release-gate", help="Evaluate JUnit test results against release policy")
+    gate_sub = gate_parser.add_subparsers(dest="gate_command", required=True)
+    evaluate_parser = gate_sub.add_parser("evaluate", help="Evaluate a JUnit XML report")
+    evaluate_parser.add_argument("--junit", required=True, help="Path to pytest/JUnit XML report")
+    evaluate_parser.add_argument("--output", "-o", required=True, help="JSON decision report path")
+    evaluate_parser.add_argument("--baseline", help="Optional JSON baseline created by baseline command")
+    evaluate_parser.add_argument("--max-failures", type=int, default=0)
+    evaluate_parser.add_argument("--max-errors", type=int, default=0)
+    evaluate_parser.add_argument("--max-skipped", type=int)
+    evaluate_parser.add_argument("--min-tests", type=int, default=1)
+    evaluate_parser.add_argument("--max-duration", type=float)
+    evaluate_parser.add_argument("--no-baseline-compare", action="store_true")
+    baseline_parser = gate_sub.add_parser("baseline", help="Create a baseline JSON file from JUnit XML")
+    baseline_parser.add_argument("--junit", required=True)
+    baseline_parser.add_argument("--output", "-o", required=True)
     return parser
 
 
@@ -10903,11 +10918,282 @@ def main(argv: Sequence[str] | None = None) -> int:
                     temp.unlink(missing_ok=True)
                 print(f"EXPORTED: {target}")
                 return 0
+        if args.command == "release-gate":
+            summary = parse_junit_xml(args.junit)
+            if args.gate_command == "baseline":
+                target = write_release_gate_baseline(summary, args.output)
+                print(f"BASELINE_CREATED: {target}")
+                return 0
+            baseline = load_release_gate_baseline(args.baseline) if args.baseline else None
+            policy = ReleaseGatePolicy(
+                max_failures=args.max_failures,
+                max_errors=args.max_errors,
+                max_skipped=args.max_skipped,
+                min_tests=args.min_tests,
+                max_duration_seconds=args.max_duration,
+                compare_baseline=not args.no_baseline_compare,
+            )
+            result = evaluate_release_gate(summary, policy, baseline=baseline)
+            target = Path(args.output)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temporary = target.with_name(target.name + f".{uuid.uuid4().hex}.tmp")
+            try:
+                temporary.write_text(json.dumps(result.to_dict(), ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+                os.replace(temporary, target)
+            finally:
+                temporary.unlink(missing_ok=True)
+            print(f"RELEASE_GATE_{'PASS' if result.passed else 'FAIL'}: {target}")
+            return 0 if result.passed else 1
     except (AgentIntegrityError, OSError, TypeError, ValueError) as exc:
         print(f"ERROR: {exc}")
         return 2
     parser.error("unsupported command")
     return 2
+
+
+# ============================================================================
+# PHASE 9: CI/CD AND RELEASE GATE
+# ============================================================================
+
+@dataclass(frozen=True)
+class JUnitTestSummary:
+    """Normalized test-run metrics extracted from a JUnit XML report."""
+    tests: int
+    failures: int
+    errors: int
+    skipped: int
+    duration_seconds: float
+
+    def __post_init__(self) -> None:
+        for name in ("tests", "failures", "errors", "skipped"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValidationError(f"{name} must be a non-negative integer")
+        if not isinstance(self.duration_seconds, (int, float)) or isinstance(self.duration_seconds, bool):
+            raise ValidationError("duration_seconds must be a non-negative number")
+        if not math.isfinite(float(self.duration_seconds)) or self.duration_seconds < 0:
+            raise ValidationError("duration_seconds must be a finite non-negative number")
+        if self.failures + self.errors + self.skipped > self.tests:
+            raise ValidationError("failures, errors, and skipped cannot exceed tests")
+
+    @property
+    def passed(self) -> int:
+        return self.tests - self.failures - self.errors - self.skipped
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "tests": self.tests,
+            "passed": self.passed,
+            "failures": self.failures,
+            "errors": self.errors,
+            "skipped": self.skipped,
+            "duration_seconds": round(float(self.duration_seconds), 6),
+        }
+
+
+@dataclass(frozen=True)
+class ReleaseGatePolicy:
+    """Explicit release thresholds; defaults require a completely green test run."""
+    max_failures: int = 0
+    max_errors: int = 0
+    max_skipped: int | None = None
+    min_tests: int = 1
+    max_duration_seconds: float | None = None
+    compare_baseline: bool = True
+
+    def __post_init__(self) -> None:
+        for name in ("max_failures", "max_errors", "min_tests"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValidationError(f"{name} must be a non-negative integer")
+        if self.max_skipped is not None and (
+            isinstance(self.max_skipped, bool) or not isinstance(self.max_skipped, int) or self.max_skipped < 0
+        ):
+            raise ValidationError("max_skipped must be a non-negative integer or None")
+        if self.max_duration_seconds is not None:
+            if isinstance(self.max_duration_seconds, bool) or not isinstance(self.max_duration_seconds, (int, float)):
+                raise ValidationError("max_duration_seconds must be a non-negative number or None")
+            if not math.isfinite(float(self.max_duration_seconds)) or self.max_duration_seconds < 0:
+                raise ValidationError("max_duration_seconds must be a finite non-negative number")
+        if not isinstance(self.compare_baseline, bool):
+            raise ValidationError("compare_baseline must be a boolean")
+
+
+@dataclass(frozen=True)
+class ReleaseGateResult:
+    """Machine-readable release decision and the reasons behind it."""
+    passed: bool
+    summary: JUnitTestSummary
+    policy: ReleaseGatePolicy
+    checks: tuple[Mapping[str, Any], ...]
+    baseline: JUnitTestSummary | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": 1,
+            "product": __product__,
+            "decision": "pass" if self.passed else "fail",
+            "passed": self.passed,
+            "summary": self.summary.to_dict(),
+            "policy": {
+                "max_failures": self.policy.max_failures,
+                "max_errors": self.policy.max_errors,
+                "max_skipped": self.policy.max_skipped,
+                "min_tests": self.policy.min_tests,
+                "max_duration_seconds": self.policy.max_duration_seconds,
+                "compare_baseline": self.policy.compare_baseline,
+            },
+            "baseline": self.baseline.to_dict() if self.baseline else None,
+            "checks": [dict(item) for item in self.checks],
+        }
+
+
+class ReleaseGateError(AgentIntegrityError):
+    """Raised when a test report or release-gate baseline is invalid."""
+
+
+def parse_junit_xml(path: str | os.PathLike[str], *, max_bytes: int = 20_000_000) -> JUnitTestSummary:
+    """Parse a bounded JUnit XML report without trusting suite summary attributes."""
+    import xml.etree.ElementTree as ET
+    report_path = Path(path)
+    try:
+        size = report_path.stat().st_size
+        if size <= 0 or size > max_bytes:
+            raise ReleaseGateError(f"JUnit report size must be between 1 and {max_bytes} bytes")
+        raw = report_path.read_bytes()
+        # Reject declarations that ElementTree does not need for ordinary JUnit.
+        upper = raw.upper()
+        if b"<!DOCTYPE" in upper or b"<!ENTITY" in upper:
+            raise ReleaseGateError("JUnit report must not contain DTD or entity declarations")
+        root = ET.fromstring(raw)
+    except ReleaseGateError:
+        raise
+    except (OSError, ET.ParseError) as exc:
+        raise ReleaseGateError(f"could not read JUnit XML report: {exc}") from exc
+    if root.tag not in {"testsuite", "testsuites"}:
+        raise ReleaseGateError("JUnit XML root must be <testsuite> or <testsuites>")
+    cases = list(root.iter("testcase"))
+    if not cases:
+        raise ReleaseGateError("JUnit XML report contains no test cases")
+    failures = errors = skipped = 0
+    duration = 0.0
+    for case in cases:
+        for child in case:
+            if child.tag == "failure":
+                failures += 1
+            elif child.tag == "error":
+                errors += 1
+            elif child.tag == "skipped":
+                skipped += 1
+        raw_time = case.attrib.get("time", "0")
+        try:
+            case_duration = float(raw_time)
+        except (TypeError, ValueError) as exc:
+            raise ReleaseGateError("JUnit testcase time must be numeric") from exc
+        if not math.isfinite(case_duration) or case_duration < 0:
+            raise ReleaseGateError("JUnit testcase time must be finite and non-negative")
+        duration += case_duration
+    try:
+        return JUnitTestSummary(
+            tests=len(cases), failures=failures, errors=errors,
+            skipped=skipped, duration_seconds=duration,
+        )
+    except ValidationError as exc:
+        raise ReleaseGateError(f"invalid JUnit metrics: {exc}") from exc
+
+
+def load_release_gate_baseline(path: str | os.PathLike[str]) -> JUnitTestSummary:
+    """Load a strict, versioned baseline created from a JUnit report."""
+    try:
+        document = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ReleaseGateError(f"could not read release-gate baseline: {exc}") from exc
+    if not isinstance(document, Mapping) or set(document) != {"schema_version", "summary"}:
+        raise ReleaseGateError("baseline must contain exactly schema_version and summary")
+    if isinstance(document.get("schema_version"), bool) or document.get("schema_version") != 1:
+        raise ReleaseGateError("unsupported release-gate baseline schema_version")
+    summary = document.get("summary")
+    if not isinstance(summary, Mapping) or set(summary) != {
+        "tests", "passed", "failures", "errors", "skipped", "duration_seconds"
+    }:
+        raise ReleaseGateError("baseline summary has an invalid schema")
+    try:
+        result = JUnitTestSummary(
+            tests=summary["tests"], failures=summary["failures"],
+            errors=summary["errors"], skipped=summary["skipped"],
+            duration_seconds=summary["duration_seconds"],
+        )
+    except (KeyError, ValidationError) as exc:
+        raise ReleaseGateError(f"invalid baseline metrics: {exc}") from exc
+    if isinstance(summary.get("passed"), bool) or summary.get("passed") != result.passed:
+        raise ReleaseGateError("baseline passed count does not match its test metrics")
+    return result
+
+
+def write_release_gate_baseline(summary: JUnitTestSummary, destination: str | os.PathLike[str]) -> Path:
+    """Atomically write a normalized baseline from a parsed test summary."""
+    if not isinstance(summary, JUnitTestSummary):
+        raise ValidationError("summary must be a JUnitTestSummary")
+    target = Path(destination)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"schema_version": 1, "summary": summary.to_dict()}
+    temporary = target.with_name(target.name + f".{uuid.uuid4().hex}.tmp")
+    try:
+        temporary.write_text(json.dumps(payload, sort_keys=True, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+        os.replace(temporary, target)
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return target
+
+
+def evaluate_release_gate(
+    summary: JUnitTestSummary,
+    policy: ReleaseGatePolicy | None = None,
+    *,
+    baseline: JUnitTestSummary | None = None,
+) -> ReleaseGateResult:
+    """Evaluate absolute thresholds and optional non-regression checks."""
+    if not isinstance(summary, JUnitTestSummary):
+        raise ValidationError("summary must be a JUnitTestSummary")
+    policy = policy or ReleaseGatePolicy()
+    if not isinstance(policy, ReleaseGatePolicy):
+        raise ValidationError("policy must be a ReleaseGatePolicy")
+    if baseline is not None and not isinstance(baseline, JUnitTestSummary):
+        raise ValidationError("baseline must be a JUnitTestSummary or None")
+    checks: list[dict[str, Any]] = []
+
+    def check(name: str, passed: bool, actual: Any, requirement: Any, message: str) -> None:
+        checks.append({"name": name, "passed": bool(passed), "actual": actual,
+                       "requirement": requirement, "message": message})
+
+    check("minimum_tests", summary.tests >= policy.min_tests, summary.tests,
+          f">= {policy.min_tests}", "Test count meets the configured minimum" if summary.tests >= policy.min_tests else "Test count is below the configured minimum")
+    check("maximum_failures", summary.failures <= policy.max_failures, summary.failures,
+          f"<= {policy.max_failures}", "Failure count is within the configured limit" if summary.failures <= policy.max_failures else "Failure count exceeds the configured limit")
+    check("maximum_errors", summary.errors <= policy.max_errors, summary.errors,
+          f"<= {policy.max_errors}", "Error count is within the configured limit" if summary.errors <= policy.max_errors else "Error count exceeds the configured limit")
+    if policy.max_skipped is not None:
+        check("maximum_skipped", summary.skipped <= policy.max_skipped, summary.skipped,
+              f"<= {policy.max_skipped}", "Skipped count is within the configured limit" if summary.skipped <= policy.max_skipped else "Skipped count exceeds the configured limit")
+    if policy.max_duration_seconds is not None:
+        check("maximum_duration", summary.duration_seconds <= policy.max_duration_seconds,
+              round(summary.duration_seconds, 6), f"<= {policy.max_duration_seconds}",
+              "Test duration is within the configured limit" if summary.duration_seconds <= policy.max_duration_seconds else "Test duration exceeds the configured limit")
+    if policy.compare_baseline and baseline is not None:
+        check("baseline_test_count", summary.tests >= baseline.tests, summary.tests,
+              f">= baseline {baseline.tests}", "Test count has not decreased" if summary.tests >= baseline.tests else "Test count decreased from baseline")
+        for metric in ("failures", "errors", "skipped"):
+            current = getattr(summary, metric)
+            previous = getattr(baseline, metric)
+            check(f"baseline_{metric}", current <= previous, current,
+                  f"<= baseline {previous}", f"{metric.title()} have not regressed" if current <= previous else f"{metric.title()} increased from baseline")
+    return ReleaseGateResult(
+        passed=all(item["passed"] for item in checks), summary=summary,
+        policy=policy, checks=tuple(checks), baseline=baseline,
+    )
 
 
 if __name__ == "__main__":
