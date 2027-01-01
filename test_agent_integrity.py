@@ -6544,3 +6544,159 @@ def test_interceptor_fails_closed_on_policy_evaluation_error():
         for event in guard.audit_log.events()
     )
     assert guard.audit_log.verify()
+
+# ============================================================
+# PHASE 5: ADVANCED FAILURE & CHAOS REGRESSION TESTS
+# ============================================================
+
+@pytest.mark.parametrize("use_idempotency", [False, True])
+def test_post_execution_chaos_evidence_failure_never_repeats_side_effect(
+    use_idempotency,
+):
+    calls = {"count": 0}
+
+    def charge():
+        calls["count"] += 1
+        return {"charged": True}
+
+    registry = ToolRegistry()
+    registry.register(
+        name="charge",
+        handler=charge,
+        input_schema={"type": "object"},
+    )
+
+    chaos = ChaosEngine(enabled=True, max_events=1)
+    chaos.add_rule(
+        ChaosFaultRule(
+            rule_id="before-latency",
+            name="Before execution",
+            fault_type="latency",
+            probability=1.0,
+            delay_seconds=0,
+        )
+    )
+    chaos.add_rule(
+        ChaosFaultRule(
+            rule_id="after-timeout",
+            name="After execution",
+            fault_type="timeout_after",
+            probability=1.0,
+        )
+    )
+
+    store = IdempotencyStore()
+    executor = ResilientToolExecutor(
+        interceptor=ToolInterceptor(registry),
+        chaos_engine=chaos,
+        idempotency_store=store,
+        retry_executor=RetryExecutor(
+            RetryPolicy(
+                max_attempts=3,
+                initial_delay_seconds=0,
+                retry_on=(Exception,),
+            )
+        ),
+    )
+
+    key = "post-execution-capacity-test" if use_idempotency else None
+    report = executor.execute(
+        make_request("charge", {}),
+        idempotency_key=key,
+    )
+
+    assert report.success is False
+    assert report.uncertain is True
+    assert report.attempts == 1
+    assert calls["count"] == 1
+
+    if use_idempotency:
+        assert store.get(key)["status"] == "uncertain"
+
+
+def test_successful_tool_execution_records_possible_commit():
+    interceptor = ToolInterceptor(make_registry())
+    result = interceptor.execute(make_request())
+
+    assert result.success is True
+    assert result.handler_started is True
+    assert result.execution_may_have_committed is True
+    assert result.record.metadata["execution_may_have_committed"] is True
+
+
+def test_idempotency_store_executes_concurrent_duplicate_once():
+    store = IdempotencyStore()
+    started = threading.Event()
+    release = threading.Event()
+    calls = {"count": 0}
+    results = []
+    errors = []
+
+    def operation():
+        calls["count"] += 1
+        started.set()
+        if not release.wait(timeout=3):
+            raise TimeoutError("Test operation was not released")
+        return {"result": "completed"}
+
+    def invoke():
+        try:
+            results.append(
+                store.execute_once(
+                    key="concurrent-key",
+                    arguments={"action": "create"},
+                    operation=operation,
+                    wait_timeout=3,
+                )
+            )
+        except Exception as error:
+            errors.append(error)
+
+    first = threading.Thread(target=invoke)
+    second = threading.Thread(target=invoke)
+
+    first.start()
+    assert started.wait(timeout=2)
+    second.start()
+    time.sleep(0.05)
+    release.set()
+
+    first.join(timeout=4)
+    second.join(timeout=4)
+
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert errors == []
+    assert calls["count"] == 1
+    assert len(results) == 2
+    assert sum(result.replayed for result in results) == 1
+    assert all(result.output == {"result": "completed"} for result in results)
+
+
+def test_chaos_decisions_are_reproducible_for_same_seed_and_call_id():
+    first = ChaosEngine(enabled=True, seed="reproducible-seed")
+    second = ChaosEngine(enabled=True, seed="reproducible-seed")
+
+    rule = ChaosFaultRule(
+        rule_id="probabilistic-fault",
+        name="Deterministic probability",
+        fault_type="exception",
+        probability=0.37,
+    )
+    first.add_rule(rule)
+    second.add_rule(rule)
+
+    one = first.evaluate(
+        tool_name="charge",
+        call_id="stable-call-id",
+        phase="before",
+    )
+    two = second.evaluate(
+        tool_name="charge",
+        call_id="stable-call-id",
+        phase="before",
+    )
+
+    assert one.triggered == two.triggered
+    assert one.rule_id == two.rule_id
+    assert one.fault_type == two.fault_type

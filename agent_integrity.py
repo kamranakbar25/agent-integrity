@@ -2912,7 +2912,7 @@ class ToolInterceptor:
                     "registry_revision": self.registry.revision,
                     "handler_started": True,
                     "failure_phase": None,
-                    "execution_may_have_committed": False,
+                    "execution_may_have_committed": True,
                 },
             )
             self._store_record(record)
@@ -2925,7 +2925,7 @@ class ToolInterceptor:
                 record=record,
                 handler_started=True,
                 failure_phase=None,
-                execution_may_have_committed=False,
+                execution_may_have_committed=True,
                 retryable=False,
             )
         except Exception as exc:
@@ -5544,11 +5544,25 @@ class ResilientToolExecutor:
                 failure_phase=result.failure_phase,
             )
         # Phase 3: faults after tool execution.
-        output, decision = self.chaos_engine.apply_after(
-            tool_name,
-            call_id,
-            result.output,
-        )
+        try:
+            output, decision = self.chaos_engine.apply_after(
+                tool_name,
+                call_id,
+                result.output,
+            )
+        except Exception as error:
+            # Tool execution has already returned. Post-execution
+            # failures must be treated as potentially committed.
+            raise ToolCallFailed(
+                tool_name=tool_name,
+                reason=(
+                    "Post-execution chaos/evidence processing failed: "
+                    f"{type(error).__name__}: {error}"
+                ),
+                execution_may_have_committed=True,
+                retryable=False,
+                failure_phase="post_execution",
+            ) from error
         return {
             "success": True,
             "output": safe_copy(output),
