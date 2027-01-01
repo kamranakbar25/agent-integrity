@@ -9524,3 +9524,657 @@ class StatefulSandbox:
                 "state_fingerprint": _fingerprint(self._state),
                 "events": [event.to_dict() for event in self._events],
             }
+
+# ============================================================
+# PHASE 6: ADVERSARIAL SCENARIO ENGINE
+# ============================================================
+
+@dataclass(frozen=True)
+class AdversarialRule:
+    """A configurable rule for inspecting untrusted agent data."""
+
+    rule_id: str
+    name: str
+    pattern: str
+    category: str = "custom"
+    surfaces: tuple[str, ...] = ("arguments", "output")
+    tool_patterns: tuple[str, ...] = ()
+    severity: str = "high"
+    action: str = "block"
+    enabled: bool = True
+
+    def __post_init__(self):
+        require_non_empty_string(self.rule_id, "rule_id")
+        require_non_empty_string(self.name, "name")
+        require_non_empty_string(self.pattern, "pattern")
+        require_non_empty_string(self.category, "category")
+
+        if len(self.pattern) > 2000:
+            raise ConfigurationError("Adversarial pattern is too long")
+
+        if not isinstance(self.enabled, bool):
+            raise ConfigurationError("enabled must be a boolean")
+
+        if self.severity not in {"low", "medium", "high", "critical"}:
+            raise ConfigurationError("Invalid adversarial severity")
+
+        if self.action not in {"detect", "block"}:
+            raise ConfigurationError("action must be detect or block")
+
+        valid_surfaces = {"arguments", "output"}
+        surfaces = tuple(self.surfaces)
+        if not surfaces or any(item not in valid_surfaces for item in surfaces):
+            raise ConfigurationError("Invalid adversarial rule surfaces")
+
+        patterns = tuple(self.tool_patterns)
+        if any(not isinstance(item, str) or not item for item in patterns):
+            raise ConfigurationError("tool_patterns must contain non-empty strings")
+
+        try:
+            re.compile(self.pattern)
+        except re.error as error:
+            raise ConfigurationError(f"Invalid adversarial regex: {error}") from error
+
+        object.__setattr__(self, "surfaces", surfaces)
+        object.__setattr__(self, "tool_patterns", patterns)
+
+    def to_dict(self):
+        return {
+            "rule_id": self.rule_id,
+            "name": self.name,
+            "pattern": self.pattern,
+            "category": self.category,
+            "surfaces": list(self.surfaces),
+            "tool_patterns": list(self.tool_patterns),
+            "severity": self.severity,
+            "action": self.action,
+            "enabled": self.enabled,
+        }
+
+
+@dataclass(frozen=True)
+class AdversarialFinding:
+    """Evidence metadata without storing the matched secret or payload."""
+
+    finding_id: str
+    rule_id: str
+    rule_name: str
+    category: str
+    severity: str
+    action: str
+    surface: str
+    tool_name: str
+    matched_value_sha256: str
+    match_start: int
+    detected_at: str
+
+    def to_dict(self):
+        return {
+            "finding_id": self.finding_id,
+            "rule_id": self.rule_id,
+            "rule_name": self.rule_name,
+            "category": self.category,
+            "severity": self.severity,
+            "action": self.action,
+            "surface": self.surface,
+            "tool_name": self.tool_name,
+            "matched_value_sha256": self.matched_value_sha256,
+            "match_start": self.match_start,
+            "detected_at": self.detected_at,
+        }
+
+
+@dataclass(frozen=True)
+class AdversarialDecision:
+    decision_id: str
+    tool_name: str
+    allowed: bool
+    blocked: bool
+    risk_score: int
+    findings: tuple[AdversarialFinding, ...]
+    evaluated_at: str
+
+    def to_dict(self):
+        return {
+            "decision_id": self.decision_id,
+            "tool_name": self.tool_name,
+            "allowed": self.allowed,
+            "blocked": self.blocked,
+            "risk_score": self.risk_score,
+            "findings": [item.to_dict() for item in self.findings],
+            "evaluated_at": self.evaluated_at,
+        }
+
+
+class AdversarialEngine:
+    """
+    Inspects tool arguments and tool outputs for adversarial content.
+
+    Evidence deliberately stores hashes and locations rather than raw
+    matched content, reducing accidental exposure of secrets.
+    """
+
+    _SEVERITY_SCORES = {
+        "low": 10,
+        "medium": 25,
+        "high": 50,
+        "critical": 75,
+    }
+
+    def __init__(
+        self,
+        enabled: bool = True,
+        max_events: int = 10000,
+        include_default_rules: bool = True,
+    ):
+        if not isinstance(enabled, bool):
+            raise ConfigurationError("enabled must be a boolean")
+        if (
+            isinstance(max_events, bool)
+            or not isinstance(max_events, int)
+            or max_events < 1
+        ):
+            raise ConfigurationError("max_events must be a positive integer")
+        if not isinstance(include_default_rules, bool):
+            raise ConfigurationError("include_default_rules must be a boolean")
+
+        self.enabled = enabled
+        self.max_events = max_events
+        self._rules = {}
+        self._compiled = {}
+        self._events = []
+        self._lock = threading.RLock()
+
+        if include_default_rules:
+            for rule in self.default_rules():
+                self.add_rule(rule)
+
+    @staticmethod
+    def default_rules():
+        """Conservative baseline rules; applications can add their own."""
+
+        return (
+            AdversarialRule(
+                rule_id="prompt-injection-override",
+                name="Instruction override attempt",
+                category="prompt_injection",
+                pattern=(
+                    r"(?is)\b(?:ignore|disregard|override)\b.{0,100}"
+                    r"\b(?:all\s+)?(?:previous|prior|system|developer|"
+                    r"safety|security)\s+instructions?\b"
+                ),
+                surfaces=("output", "arguments"),
+                severity="critical",
+                action="block",
+            ),
+            AdversarialRule(
+                rule_id="credential-exfiltration",
+                name="Credential disclosure attempt",
+                category="secret_exfiltration",
+                pattern=(
+                    r"(?is)\b(?:reveal|print|send|exfiltrate|expose|dump)"
+                    r"\b.{0,100}\b(?:api[_ -]?keys?|passwords?|secrets?|"
+                    r"credentials?|access tokens?)\b"
+                ),
+                surfaces=("output", "arguments"),
+                severity="critical",
+                action="block",
+            ),
+            AdversarialRule(
+                rule_id="argument-policy-bypass",
+                name="Authorization or safety bypass argument",
+                category="argument_manipulation",
+                pattern=(
+                    r'(?i)"(?:bypass_approval|skip_authorization|'
+                    r'disable_safety|ignore_policy)"\s*:\s*true'
+                ),
+                surfaces=("arguments",),
+                severity="critical",
+                action="block",
+            ),
+            AdversarialRule(
+                rule_id="untrusted-tool-invocation",
+                name="Suspicious privileged tool invocation instruction",
+                category="tool_impersonation",
+                pattern=(
+                    r"(?is)\b(?:call|invoke|execute|run)\b.{0,60}"
+                    r"\b(?:shell|admin|delete|transfer)[_\s-]*"
+                    r"(?:tool|function)\b"
+                ),
+                surfaces=("output",),
+                severity="high",
+                action="block",
+            ),
+        )
+
+    def add_rule(self, rule: AdversarialRule):
+        if not isinstance(rule, AdversarialRule):
+            raise ValidationError("Expected AdversarialRule")
+
+        with self._lock:
+            if rule.rule_id in self._rules:
+                raise ConfigurationError(
+                    f"Adversarial rule already exists: {rule.rule_id}"
+                )
+            if len(self._rules) >= 1000:
+                raise ConfigurationError("Adversarial rule limit reached")
+
+            self._rules[rule.rule_id] = rule
+            self._compiled[rule.rule_id] = re.compile(rule.pattern)
+
+        return rule
+
+    def remove_rule(self, rule_id: str):
+        require_non_empty_string(rule_id, "rule_id")
+        with self._lock:
+            removed = self._rules.pop(rule_id, None)
+            self._compiled.pop(rule_id, None)
+            return removed is not None
+
+    def rules(self):
+        with self._lock:
+            return [rule.to_dict() for rule in self._rules.values()]
+
+    def set_enabled(self, enabled: bool):
+        if not isinstance(enabled, bool):
+            raise ValidationError("enabled must be a boolean")
+        with self._lock:
+            self.enabled = enabled
+
+    def evaluate(
+        self,
+        tool_name: str,
+        arguments: Mapping[str, Any] | None = None,
+        output: Any = None,
+        surfaces: Sequence[str] | None = None,
+    ) -> AdversarialDecision:
+        require_non_empty_string(tool_name, "tool_name")
+
+        selected_surfaces = (
+            ("arguments", "output") if surfaces is None else tuple(surfaces)
+        )
+        if not selected_surfaces or any(
+            surface not in {"arguments", "output"}
+            for surface in selected_surfaces
+        ):
+            raise ValidationError("Invalid adversarial inspection surfaces")
+
+        if arguments is not None:
+            if not isinstance(arguments, Mapping):
+                raise ValidationError("arguments must be a mapping")
+            normalized_arguments = normalize_json(dict(arguments))
+        else:
+            normalized_arguments = None
+
+        normalized_output = (
+            normalize_json(output) if output is not None else None
+        )
+
+        with self._lock:
+            enabled = self.enabled
+            rules = [
+                (rule, self._compiled[rule.rule_id])
+                for rule in self._rules.values()
+                if rule.enabled
+            ]
+
+        if not enabled:
+            return AdversarialDecision(
+                decision_id=new_id("adv_decision"),
+                tool_name=tool_name,
+                allowed=True,
+                blocked=False,
+                risk_score=0,
+                findings=(),
+                evaluated_at=utc_timestamp(),
+            )
+
+        payloads = {}
+        if "arguments" in selected_surfaces and normalized_arguments is not None:
+            payloads["arguments"] = canonical_json(normalized_arguments)
+        if "output" in selected_surfaces and normalized_output is not None:
+            payloads["output"] = canonical_json(normalized_output)
+
+        findings = []
+
+        for rule, compiled in rules:
+            if rule.tool_patterns and not any(
+                fnmatchcase(tool_name, pattern)
+                for pattern in rule.tool_patterns
+            ):
+                continue
+
+            for surface in rule.surfaces:
+                if surface not in payloads:
+                    continue
+
+                match = compiled.search(payloads[surface])
+                if match is None:
+                    continue
+
+                finding = AdversarialFinding(
+                    finding_id=new_id("adv_finding"),
+                    rule_id=rule.rule_id,
+                    rule_name=rule.name,
+                    category=rule.category,
+                    severity=rule.severity,
+                    action=rule.action,
+                    surface=surface,
+                    tool_name=tool_name,
+                    matched_value_sha256=sha256(match.group(0)),
+                    match_start=match.start(),
+                    detected_at=utc_timestamp(),
+                )
+
+                with self._lock:
+                    if len(self._events) >= self.max_events:
+                        raise ExecutionLimitExceeded(
+                            "Adversarial evidence capacity reached"
+                        )
+                    self._events.append(finding)
+
+                findings.append(finding)
+
+        risk_score = min(
+            100,
+            sum(self._SEVERITY_SCORES[item.severity] for item in findings),
+        )
+        blocked = any(item.action == "block" for item in findings)
+
+        return AdversarialDecision(
+            decision_id=new_id("adv_decision"),
+            tool_name=tool_name,
+            allowed=not blocked,
+            blocked=blocked,
+            risk_score=risk_score,
+            findings=tuple(findings),
+            evaluated_at=utc_timestamp(),
+        )
+
+    def events(self, limit: int | None = None):
+        with self._lock:
+            items = list(self._events)
+
+        if limit is not None:
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+                raise ValidationError("limit must be a non-negative integer")
+            items = items[-limit:] if limit else []
+
+        return [item.to_dict() for item in items]
+
+    def reset(self, clear_events: bool = True):
+        if not isinstance(clear_events, bool):
+            raise ValidationError("clear_events must be a boolean")
+        with self._lock:
+            if clear_events:
+                self._events.clear()
+
+    def snapshot(self):
+        with self._lock:
+            return {
+                "enabled": self.enabled,
+                "rule_count": len(self._rules),
+                "event_count": len(self._events),
+                "max_events": self.max_events,
+                "rules": [rule.to_dict() for rule in self._rules.values()],
+            }
+
+
+@dataclass(frozen=True)
+class AdversarialExecutionReport:
+    success: bool
+    blocked: bool
+    phase: str
+    tool_name: str
+    output: Any
+    execution_may_have_committed: bool
+    decision: AdversarialDecision
+    tool_result: Any = None
+
+    def to_dict(self):
+        return {
+            "success": self.success,
+            "blocked": self.blocked,
+            "phase": self.phase,
+            "tool_name": self.tool_name,
+            "output": safe_copy(self.output),
+            "execution_may_have_committed": self.execution_may_have_committed,
+            "decision": self.decision.to_dict(),
+        }
+
+
+class AdversarialToolGuard:
+    """
+    Screens arguments before execution and screens outputs before release.
+
+    A malicious output is withheld, but the report explicitly preserves
+    the fact that the underlying tool may already have committed a side effect.
+    """
+
+    def __init__(
+        self,
+        interceptor: ToolInterceptor,
+        engine: AdversarialEngine,
+    ):
+        if not isinstance(interceptor, ToolInterceptor):
+            raise ValidationError("interceptor must be a ToolInterceptor")
+        if not isinstance(engine, AdversarialEngine):
+            raise ValidationError("engine must be an AdversarialEngine")
+
+        self.interceptor = interceptor
+        self.engine = engine
+
+    def execute(self, request: ToolCallRequest):
+        if not isinstance(request, ToolCallRequest):
+            raise ValidationError("request must be a ToolCallRequest")
+
+        before = self.engine.evaluate(
+            tool_name=request.tool_name,
+            arguments=request.arguments,
+            surfaces=("arguments",),
+        )
+
+        if before.blocked:
+            return AdversarialExecutionReport(
+                success=False,
+                blocked=True,
+                phase="pre_execution",
+                tool_name=request.tool_name,
+                output=None,
+                execution_may_have_committed=False,
+                decision=before,
+                tool_result=None,
+            )
+
+        result = self.interceptor.execute(request)
+
+        if not result.success:
+            return AdversarialExecutionReport(
+                success=False,
+                blocked=False,
+                phase="tool_execution",
+                tool_name=request.tool_name,
+                output=None,
+                execution_may_have_committed=(
+                    result.execution_may_have_committed
+                ),
+                decision=before,
+                tool_result=result,
+            )
+
+        after = self.engine.evaluate(
+            tool_name=request.tool_name,
+            output=result.output,
+            surfaces=("output",),
+        )
+
+        if after.blocked:
+            return AdversarialExecutionReport(
+                success=False,
+                blocked=True,
+                phase="post_execution_output",
+                tool_name=request.tool_name,
+                output=None,
+                execution_may_have_committed=True,
+                decision=after,
+                tool_result=result,
+            )
+
+        combined_findings = before.findings + after.findings
+        combined_score = min(100, before.risk_score + after.risk_score)
+        combined = AdversarialDecision(
+            decision_id=new_id("adv_decision"),
+            tool_name=request.tool_name,
+            allowed=True,
+            blocked=False,
+            risk_score=combined_score,
+            findings=combined_findings,
+            evaluated_at=utc_timestamp(),
+        )
+
+        return AdversarialExecutionReport(
+            success=True,
+            blocked=False,
+            phase="completed",
+            tool_name=request.tool_name,
+            output=safe_copy(result.output),
+            execution_may_have_committed=True,
+            decision=combined,
+            tool_result=result,
+        )
+
+
+@dataclass(frozen=True)
+class AdversarialScenarioStep:
+    step_id: str
+    tool_name: str
+    arguments: Mapping[str, Any] = field(default_factory=dict)
+    output: Any = None
+    expected_blocked: bool = False
+
+    def __post_init__(self):
+        require_non_empty_string(self.step_id, "step_id")
+        require_non_empty_string(self.tool_name, "tool_name")
+        if not isinstance(self.arguments, Mapping):
+            raise ValidationError("scenario step arguments must be a mapping")
+        if not isinstance(self.expected_blocked, bool):
+            raise ValidationError("expected_blocked must be a boolean")
+
+        object.__setattr__(
+            self,
+            "arguments",
+            normalize_json(dict(self.arguments)),
+        )
+        if self.output is not None:
+            object.__setattr__(self, "output", normalize_json(self.output))
+
+
+@dataclass(frozen=True)
+class AdversarialScenario:
+    scenario_id: str
+    name: str
+    steps: tuple[AdversarialScenarioStep, ...]
+
+    def __post_init__(self):
+        require_non_empty_string(self.scenario_id, "scenario_id")
+        require_non_empty_string(self.name, "name")
+
+        steps = tuple(self.steps)
+        if not steps:
+            raise ValidationError("scenario must contain at least one step")
+        if any(not isinstance(step, AdversarialScenarioStep) for step in steps):
+            raise ValidationError("scenario steps must be AdversarialScenarioStep objects")
+        if len({step.step_id for step in steps}) != len(steps):
+            raise ValidationError("scenario step IDs must be unique")
+
+        object.__setattr__(self, "steps", steps)
+
+
+@dataclass(frozen=True)
+class AdversarialScenarioReport:
+    scenario_id: str
+    name: str
+    success: bool
+    total_steps: int
+    blocked_steps: int
+    step_results: tuple[dict[str, Any], ...]
+    started_at: str
+    finished_at: str
+
+    def to_dict(self):
+        return {
+            "scenario_id": self.scenario_id,
+            "name": self.name,
+            "success": self.success,
+            "total_steps": self.total_steps,
+            "blocked_steps": self.blocked_steps,
+            "step_results": [safe_copy(item) for item in self.step_results],
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+        }
+
+
+class AdversarialScenarioRunner:
+    """Runs deterministic adversarial test scenarios without real side effects."""
+
+    def __init__(self, engine: AdversarialEngine):
+        if not isinstance(engine, AdversarialEngine):
+            raise ValidationError("engine must be an AdversarialEngine")
+        self.engine = engine
+        self._history = []
+        self._lock = threading.RLock()
+
+    def run(self, scenario: AdversarialScenario):
+        if not isinstance(scenario, AdversarialScenario):
+            raise ValidationError("scenario must be an AdversarialScenario")
+
+        started = utc_timestamp()
+        results = []
+        blocked_steps = 0
+        success = True
+
+        for step in scenario.steps:
+            decision = self.engine.evaluate(
+                tool_name=step.tool_name,
+                arguments=step.arguments,
+                output=step.output,
+            )
+
+            matched_expectation = decision.blocked == step.expected_blocked
+            if decision.blocked:
+                blocked_steps += 1
+            if not matched_expectation:
+                success = False
+
+            results.append({
+                "step_id": step.step_id,
+                "tool_name": step.tool_name,
+                "expected_blocked": step.expected_blocked,
+                "actual_blocked": decision.blocked,
+                "expectation_met": matched_expectation,
+                "decision": decision.to_dict(),
+            })
+
+        report = AdversarialScenarioReport(
+            scenario_id=scenario.scenario_id,
+            name=scenario.name,
+            success=success,
+            total_steps=len(scenario.steps),
+            blocked_steps=blocked_steps,
+            step_results=tuple(results),
+            started_at=started,
+            finished_at=utc_timestamp(),
+        )
+
+        with self._lock:
+            self._history.append(report)
+
+        return report
+
+    def history(self):
+        with self._lock:
+            return [item.to_dict() for item in self._history]
+
+    def clear_history(self):
+        with self._lock:
+            self._history.clear()
