@@ -56,6 +56,8 @@ __description__ = "AI Agent Reliability and Action Integrity Infrastructure"
 # 1. CONFIGURATION
 # ============================================================================
 @dataclass(frozen=True)
+
+
 class EngineConfig:
     """
     Global configuration for the Agent Integrity runtime.
@@ -78,6 +80,7 @@ class EngineConfig:
     isolate_plugin_errors: bool = True
     enable_evidence: bool = True
     enable_execution_history: bool = True
+
     def __post_init__(self) -> None:
         positive_fields = (
             "max_tool_calls",
@@ -118,9 +121,12 @@ DEFAULT_CONFIG = EngineConfig()
 # ============================================================================
 # 2. EXCEPTION HIERARCHY
 # ============================================================================
+
+
 class AgentIntegrityError(Exception):
     """Base exception for all Agent Integrity errors."""
     code = "AGENT_INTEGRITY_ERROR"
+
     def __init__(
         self,
         message: str,
@@ -130,6 +136,7 @@ class AgentIntegrityError(Exception):
         super().__init__(message)
         self.message = message
         self.details = dict(details or {})
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "type": type(self).__name__,
@@ -137,20 +144,35 @@ class AgentIntegrityError(Exception):
             "message": self.message,
             "details": normalize_json(self.details),
         }
+
+
 class ConfigurationError(AgentIntegrityError):
     code = "CONFIGURATION_ERROR"
+
+
 class ValidationError(AgentIntegrityError):
     code = "VALIDATION_ERROR"
+
+
 class SerializationError(AgentIntegrityError):
     code = "SERIALIZATION_ERROR"
+
+
 class ExecutionError(AgentIntegrityError):
     code = "EXECUTION_ERROR"
+
+
 class ExecutionLimitExceeded(ExecutionError):
     code = "EXECUTION_LIMIT_EXCEEDED"
+
+
 class ExecutionCancelled(ExecutionError):
     code = "EXECUTION_CANCELLED"
+
+
 class ResourceLockAcquisitionTimeout(ExecutionError):
     code = "RESOURCE_LOCK_TIMEOUT"
+
     def __init__(self, resource_key, timeout_seconds):
         self.resource_key = resource_key
         self.timeout_seconds = timeout_seconds
@@ -161,8 +183,11 @@ class ResourceLockAcquisitionTimeout(ExecutionError):
         super().__init__(
             f"Timed out waiting for resource lock: {resource_key}"
         )
+
+
 class ToolConcurrencyAcquisitionTimeout(ExecutionError):
     code = "TOOL_CONCURRENCY_TIMEOUT"
+
     def __init__(self, tool_name, timeout_seconds):
         self.tool_name = tool_name
         self.timeout_seconds = timeout_seconds
@@ -173,18 +198,26 @@ class ToolConcurrencyAcquisitionTimeout(ExecutionError):
         super().__init__(
             f"Timed out waiting for concurrency slot: {tool_name}"
         )
+
+
 class ToolError(ExecutionError):
     code = "TOOL_ERROR"
+
+
 class UnknownToolError(ToolError):
     code = "UNKNOWN_TOOL"
+
     def __init__(self, tool_name: str):
         self.tool_name = tool_name
         super().__init__(
             f"Unknown tool: {tool_name}",
             details={"tool_name": tool_name},
         )
+
+
 class ToolExecutionError(ToolError):
     code = "TOOL_EXECUTION_ERROR"
+
     def __init__(
         self,
         tool_name: str,
@@ -201,14 +234,23 @@ class ToolExecutionError(ToolError):
                 "call_id": call_id,
             },
         )
+
+
 class InvalidArgumentsError(ValidationError):
     code = "INVALID_TOOL_ARGUMENTS"
+
+
 class PolicyError(AgentIntegrityError):
     code = "POLICY_ERROR"
+
+
 class PolicyEvaluationError(PolicyError):
     code = "POLICY_EVALUATION_ERROR"
+
+
 class PolicyViolation(PolicyError):
     code = "POLICY_VIOLATION"
+
     def __init__(
         self,
         tool_name: str,
@@ -227,23 +269,39 @@ class PolicyViolation(PolicyError):
                 "policy_name": policy_name,
             },
         )
+
+
 class EvidenceError(AgentIntegrityError):
     code = "EVIDENCE_ERROR"
+
+
 class EvidenceIntegrityError(EvidenceError):
     code = "EVIDENCE_INTEGRITY_ERROR"
+
+
 class PluginError(AgentIntegrityError):
     code = "PLUGIN_ERROR"
+
+
 class AssertionErrorBase(AgentIntegrityError):
     code = "ASSERTION_ERROR"
+
+
 class TestDefinitionError(ValidationError):
     code = "TEST_DEFINITION_ERROR"
+
+
 class RunNotFoundError(AgentIntegrityError):
     code = "RUN_NOT_FOUND"
+
+
 class ReplayError(AgentIntegrityError):
     code = "REPLAY_ERROR"
 # ============================================================================
 # 3. CORE ENUMERATIONS
 # ============================================================================
+
+
 class RunStatus(str, Enum):
     CREATED = "created"
     INITIALIZING = "initializing"
@@ -254,6 +312,8 @@ class RunStatus(str, Enum):
     ERROR = "error"
     CANCELLED = "cancelled"
     TIMED_OUT = "timed_out"
+
+
 class FailureKind(str, Enum):
     NONE = "none"
     AGENT_ERROR = "agent_error"
@@ -270,6 +330,8 @@ class FailureKind(str, Enum):
     EVIDENCE_ERROR = "evidence_error"
     CANCELLED = "cancelled"
     INTERNAL_ERROR = "internal_error"
+
+
 class EventType(str, Enum):
     RUN_CREATED = "run_created"
     RUN_STARTED = "run_started"
@@ -299,6 +361,8 @@ class EventType(str, Enum):
     PLUGIN_STARTED = "plugin_started"
     PLUGIN_FAILED = "plugin_failed"
     CUSTOM = "custom"
+
+
 class ToolCallStatus(str, Enum):
     CREATED = "created"
     VALIDATING = "validating"
@@ -308,28 +372,38 @@ class ToolCallStatus(str, Enum):
     FAILED = "failed"
     TIMED_OUT = "timed_out"
     CANCELLED = "cancelled"
+
+
 class PolicyEffect(str, Enum):
     ALLOW = "allow"
     DENY = "deny"
     REQUIRE_APPROVAL = "require_approval"
+
+
 class AssertionStatus(str, Enum):
     PENDING = "pending"
     PASSED = "passed"
     FAILED = "failed"
     ERROR = "error"
     SKIPPED = "skipped"
+
+
 class Severity(str, Enum):
     INFO = "info"
     LOW = "low"
     MEDIUM = "medium"
     HIGH = "high"
     CRITICAL = "critical"
+
+
 class EnvironmentType(str, Enum):
     LOCAL = "local"
     TEST = "test"
     STAGING = "staging"
     PRODUCTION = "production"
     SIMULATED = "simulated"
+
+
 class PluginPriority(int, Enum):
     LOWEST = 0
     LOW = 25
@@ -339,26 +413,38 @@ class PluginPriority(int, Enum):
 # ============================================================================
 # 4. TIME UTILITIES
 # ============================================================================
+
+
 def utc_now() -> datetime:
     """Return timezone-aware UTC datetime."""
     return datetime.now(timezone.utc)
+
+
 def utc_timestamp() -> str:
     """Return an ISO-8601 UTC timestamp."""
     return utc_now().isoformat(timespec="microseconds")
+
+
 def unix_timestamp() -> float:
     return time.time()
+
+
 def monotonic_timestamp() -> float:
     """
     Return monotonic time for measuring elapsed durations.
     Unlike wall-clock time, monotonic time does not move backwards.
     """
     return time.monotonic()
+
+
 def elapsed_time(start: float, end: float | None = None) -> float:
     end = monotonic_timestamp() if end is None else end
     return max(0.0, end - start)
 # ============================================================================
 # 5. IDENTIFIER UTILITIES
 # ============================================================================
+
+
 def new_id(prefix: str | None = None) -> str:
     """
     Generate a unique identifier.
@@ -372,10 +458,14 @@ def new_id(prefix: str | None = None) -> str:
         return value
     validate_identifier(prefix, "prefix")
     return f"{prefix}_{value}"
+
+
 def short_id(length: int = 12) -> str:
     if not isinstance(length, int) or not 4 <= length <= 64:
         raise ValueError("length must be between 4 and 64")
     return secrets.token_hex(32)[:length]
+
+
 def validate_identifier(
     value: str,
     field_name: str = "identifier",
@@ -400,6 +490,8 @@ def validate_identifier(
 # ============================================================================
 # 6. STRICT JSON NORMALIZATION
 # ============================================================================
+
+
 def normalize_json(
     value: Any,
     *,
@@ -487,6 +579,8 @@ def normalize_json(
         return normalized
     finally:
         _visited.remove(object_id)
+
+
 def validate_json_size(
     value: Any,
     *,
@@ -511,12 +605,16 @@ def validate_json_size(
             f"Serialized data exceeds limit: {size} > {maximum_bytes}"
         )
     return size
+
+
 def safe_copy(value: Any) -> Any:
     """Deep copy utility for internal objects."""
     return copy.deepcopy(value)
 # ============================================================================
 # 7. CANONICAL SERIALIZATION
 # ============================================================================
+
+
 def canonical_json(
     value: Any,
     *,
@@ -543,6 +641,8 @@ def canonical_json(
         raise SerializationError(
             f"Canonical serialization failed: {exc}"
         ) from exc
+
+
 def json_fingerprint(value: Any) -> str:
     return hashlib.sha256(
         canonical_json(value).encode("utf-8")
@@ -550,12 +650,16 @@ def json_fingerprint(value: Any) -> str:
 # ============================================================================
 # 8. HASHING AND INTEGRITY UTILITIES
 # ============================================================================
+
+
 def sha256(value: str | bytes) -> str:
     if isinstance(value, str):
         value = value.encode("utf-8")
     if not isinstance(value, bytes):
         raise TypeError("sha256 accepts only str or bytes")
     return hashlib.sha256(value).hexdigest()
+
+
 def hmac_sha256(
     value: str | bytes,
     secret: str | bytes,
@@ -571,6 +675,8 @@ def hmac_sha256(
         value,
         hashlib.sha256,
     ).hexdigest()
+
+
 def constant_time_compare(
     first: str,
     second: str,
@@ -578,6 +684,8 @@ def constant_time_compare(
     if not isinstance(first, str) or not isinstance(second, str):
         return False
     return hmac.compare_digest(first, second)
+
+
 def verify_sha256(
     value: str | bytes,
     expected_digest: str,
@@ -590,61 +698,80 @@ def verify_sha256(
         actual,
         expected_digest,
     )
+
+
 def object_fingerprint(value: Any) -> str:
     return sha256(canonical_json(value))
 # ============================================================================
 # 9. THREAD-SAFE PRIMITIVES
 # ============================================================================
+
+
 class AtomicCounter:
     """Thread-safe monotonically increasing counter."""
+
     def __init__(self, initial: int = 0):
         if not isinstance(initial, int):
             raise TypeError("initial must be an integer")
         self._value = initial
         self._lock = threading.Lock()
+
     def increment(self, amount: int = 1) -> int:
         if not isinstance(amount, int):
             raise TypeError("amount must be an integer")
         with self._lock:
             self._value += amount
             return self._value
+
     def get(self) -> int:
         with self._lock:
             return self._value
+
     def reset(self, value: int = 0) -> None:
         with self._lock:
             self._value = value
+
+
 class CancellationToken:
     """
     Cooperative cancellation primitive.
     Execution components can periodically check whether cancellation
     has been requested.
     """
+
     def __init__(self):
         self._event = threading.Event()
         self._reason: str | None = None
         self._lock = threading.Lock()
+
     def cancel(self, reason: str = "Execution cancelled") -> None:
         with self._lock:
             if not self._event.is_set():
                 self._reason = reason
                 self._event.set()
     @property
+
     def cancelled(self) -> bool:
         return self._event.is_set()
     @property
+
     def reason(self) -> str | None:
         with self._lock:
             return self._reason
+
     def raise_if_cancelled(self) -> None:
         if self.cancelled:
             raise ExecutionCancelled(
                 self.reason or "Execution cancelled"
             )
+
     def wait(self, timeout: float | None = None) -> bool:
         return self._event.wait(timeout)
+
+
 class Deadline:
     """Monotonic execution deadline."""
+
     def __init__(self, timeout_seconds: float | None = None):
         if timeout_seconds is not None:
             if (
@@ -665,11 +792,13 @@ class Deadline:
             else self.started_at + timeout_seconds
         )
     @property
+
     def expired(self) -> bool:
         if self.expires_at is None:
             return False
         return monotonic_timestamp() >= self.expires_at
     @property
+
     def remaining(self) -> float | None:
         if self.expires_at is None:
             return None
@@ -677,6 +806,7 @@ class Deadline:
             0.0,
             self.expires_at - monotonic_timestamp(),
         )
+
     def raise_if_expired(self) -> None:
         if self.expired:
             raise ExecutionLimitExceeded(
@@ -685,6 +815,8 @@ class Deadline:
 # ============================================================================
 # 10. VALIDATION HELPERS
 # ============================================================================
+
+
 def require_type(
     value: Any,
     expected_type: type | tuple[type, ...],
@@ -696,6 +828,8 @@ def require_type(
             f"{expected_type}"
         )
     return value
+
+
 def require_non_empty_string(
     value: Any,
     field_name: str,
@@ -715,6 +849,8 @@ def require_non_empty_string(
             f"{field_name} exceeds maximum length"
         )
     return value
+
+
 def require_mapping(
     value: Any,
     field_name: str,
@@ -724,6 +860,8 @@ def require_mapping(
             f"{field_name} must be a mapping"
         )
     return value
+
+
 def require_callable(
     value: Any,
     field_name: str,
@@ -733,6 +871,8 @@ def require_callable(
             f"{field_name} must be callable"
         )
     return value
+
+
 def require_positive_number(
     value: Any,
     field_name: str,
@@ -746,6 +886,8 @@ def require_positive_number(
             f"{field_name} must be finite and positive"
         )
     return float(value)
+
+
 def validate_tool_arguments(
     arguments: Any,
     *,
@@ -771,6 +913,8 @@ def validate_tool_arguments(
 # ============================================================================
 # 11. INTERNAL METADATA HELPERS
 # ============================================================================
+
+
 def build_metadata(
     *,
     component: str,
@@ -783,6 +927,8 @@ def build_metadata(
         "created_at": utc_timestamp(),
         "attributes": normalize_json(dict(attributes or {})),
     }
+
+
 def environment_metadata() -> dict[str, Any]:
     """
     Capture non-secret runtime metadata.
@@ -843,8 +989,11 @@ TERMINAL_RUN_STATUSES = frozenset({
     RunStatus.CANCELLED,
     RunStatus.TIMED_OUT,
 })
+
+
 class InvalidStateTransition(ExecutionError):
     code = "INVALID_STATE_TRANSITION"
+
     def __init__(
         self,
         current: RunStatus,
@@ -861,12 +1010,16 @@ class InvalidStateTransition(ExecutionError):
             },
         )
 @dataclass(frozen=True)
+
+
 class StateTransition:
     previous: RunStatus
     current: RunStatus
     timestamp: str
     reason: str | None = None
     sequence: int = 0
+
+
 class LifecycleManager:
     """
     Controls valid state transitions for an execution.
@@ -878,6 +1031,7 @@ class LifecycleManager:
         - Transition reason
     Terminal states cannot be reopened.
     """
+
     def __init__(
         self,
         initial_status: RunStatus = RunStatus.CREATED,
@@ -886,20 +1040,25 @@ class LifecycleManager:
         self._history: list[StateTransition] = []
         self._lock = threading.RLock()
     @property
+
     def status(self) -> RunStatus:
         with self._lock:
             return self._status
     @property
+
     def history(self) -> tuple[StateTransition, ...]:
         with self._lock:
             return tuple(self._history)
     @property
+
     def terminal(self) -> bool:
         with self._lock:
             return self._status in TERMINAL_RUN_STATUSES
+
     def can_transition(self, target: RunStatus) -> bool:
         with self._lock:
             return target in RUN_TRANSITIONS[self._status]
+
     def transition(
         self,
         target: RunStatus,
@@ -921,6 +1080,7 @@ class LifecycleManager:
             self._history.append(transition)
             self._status = target
             return transition
+
     def force_terminal(
         self,
         target: RunStatus,
@@ -950,6 +1110,8 @@ class LifecycleManager:
 # 13. EXECUTION IDENTIFIERS AND TRACE CONTEXT
 # ============================================================================
 @dataclass(frozen=True)
+
+
 class ExecutionIdentity:
     run_id: str
     test_id: str
@@ -957,6 +1119,7 @@ class ExecutionIdentity:
     session_id: str
     parent_run_id: str | None = None
     @classmethod
+
     def create(
         cls,
         test_id: str,
@@ -969,6 +1132,7 @@ class ExecutionIdentity:
             session_id=new_id("session"),
             parent_run_id=parent_run_id,
         )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "run_id": self.run_id,
@@ -978,12 +1142,15 @@ class ExecutionIdentity:
             "parent_run_id": self.parent_run_id,
         }
 @dataclass(frozen=True)
+
+
 class TraceContext:
     trace_id: str
     span_id: str
     parent_span_id: str | None = None
     correlation_id: str | None = None
     @classmethod
+
     def create(
         cls,
         parent: "TraceContext | None" = None,
@@ -995,11 +1162,13 @@ class TraceContext:
             parent_span_id=parent.span_id if parent else None,
             correlation_id=correlation_id or new_id("correlation"),
         )
+
     def child(self) -> "TraceContext":
         return TraceContext.create(
             parent=self,
             correlation_id=self.correlation_id,
         )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "trace_id": self.trace_id,
@@ -1011,6 +1180,8 @@ class TraceContext:
 # 14. EXECUTION EVENTS
 # ============================================================================
 @dataclass(frozen=True)
+
+
 class LifecycleEvent:
     event_id: str
     run_id: str
@@ -1020,9 +1191,11 @@ class LifecycleEvent:
     source: str
     payload_json: str
     @property
+
     def payload(self) -> dict[str, Any]:
         return json.loads(self.payload_json)
     @classmethod
+
     def create(
         cls,
         run_id: str,
@@ -1048,12 +1221,15 @@ class LifecycleEvent:
                 config=config,
             ),
         )
+
+
 class EventBuffer:
     """
     Thread-safe lifecycle event collection.
     Events are ordered by sequence number and are returned as immutable
     snapshots.
     """
+
     def __init__(
         self,
         run_id: str,
@@ -1067,6 +1243,7 @@ class EventBuffer:
         self.config = config
         self._events: list[LifecycleEvent] = []
         self._lock = threading.RLock()
+
     def emit(
         self,
         event_type: EventType,
@@ -1088,9 +1265,11 @@ class EventBuffer:
             )
             self._events.append(event)
             return event
+
     def snapshot(self) -> tuple[LifecycleEvent, ...]:
         with self._lock:
             return tuple(self._events)
+
     def count(self, event_type: EventType | None = None) -> int:
         with self._lock:
             if event_type is None:
@@ -1099,6 +1278,7 @@ class EventBuffer:
                 event.event_type == event_type
                 for event in self._events
             )
+
     def find(
         self,
         event_type: EventType | None = None,
@@ -1122,12 +1302,15 @@ class EventBuffer:
 # 15. EXECUTION RESOURCE LIMITS
 # ============================================================================
 @dataclass(frozen=True)
+
+
 class ResourceLimits:
     max_tool_calls: int = 500
     max_execution_depth: int = 50
     timeout_seconds: float | None = None
     max_events: int = 10000
     max_state_bytes: int = 5_000_000
+
     def __post_init__(self) -> None:
         for name in (
             "max_tool_calls",
@@ -1150,6 +1333,7 @@ class ResourceLimits:
                 "timeout_seconds",
             )
     @classmethod
+
     def from_config(
         cls,
         config: EngineConfig,
@@ -1161,12 +1345,15 @@ class ResourceLimits:
             timeout_seconds=timeout_seconds,
             max_events=config.max_evidence_records,
         )
+
+
 class ResourceTracker:
     """
     Tracks execution resource consumption.
     The tracker is shared across execution components so that tool calls,
     nested operations and state updates cannot independently bypass limits.
     """
+
     def __init__(self, limits: ResourceLimits):
         self.limits = limits
         self._tool_calls = AtomicCounter()
@@ -1177,22 +1364,28 @@ class ResourceTracker:
         self._state_bytes = 0
         self.deadline = Deadline(limits.timeout_seconds)
     @property
+
     def tool_calls(self) -> int:
         return self._tool_calls.get()
     @property
+
     def event_count(self) -> int:
         return self._event_count.get()
     @property
+
     def current_depth(self) -> int:
         return self._depth.get()
     @property
+
     def peak_depth(self) -> int:
         with self._lock:
             return self._peak_depth
     @property
+
     def state_bytes(self) -> int:
         with self._lock:
             return self._state_bytes
+
     def record_tool_call(self) -> int:
         self.check_deadline()
         with self._lock:
@@ -1202,6 +1395,7 @@ class ResourceTracker:
                     "Maximum tool call count exceeded"
                 )
             return self._tool_calls.increment()
+
     def record_event(self) -> int:
         with self._lock:
             current = self._event_count.get()
@@ -1210,6 +1404,7 @@ class ResourceTracker:
                     "Maximum event count exceeded"
                 )
             return self._event_count.increment()
+
     def enter_depth(self) -> int:
         self.check_deadline()
         value = self._depth.increment()
@@ -1224,6 +1419,7 @@ class ResourceTracker:
                 "Maximum execution depth exceeded"
             )
         return value
+
     def exit_depth(self) -> None:
         with self._lock:
             current = self._depth.get()
@@ -1232,6 +1428,7 @@ class ResourceTracker:
                     "Execution depth counter underflow"
                 )
             self._depth.increment(-1)
+
     def update_state_size(self, size: int) -> None:
         if size < 0:
             raise ValueError("size cannot be negative")
@@ -1241,8 +1438,10 @@ class ResourceTracker:
             )
         with self._lock:
             self._state_bytes = size
+
     def check_deadline(self) -> None:
         self.deadline.raise_if_expired()
+
     def snapshot(self) -> dict[str, Any]:
         return {
             "tool_calls": self.tool_calls,
@@ -1257,12 +1456,15 @@ class ResourceTracker:
 # ============================================================================
 # 16. EXECUTION STATE
 # ============================================================================
+
+
 class ExecutionState:
     """
     Thread-safe key-value state owned by one execution.
     State updates are JSON-validated and size-limited.
     Snapshots are detached from internal storage.
     """
+
     def __init__(
         self,
         maximum_bytes: int = 5_000_000,
@@ -1276,18 +1478,22 @@ class ExecutionState:
         self._version = 0
         self._lock = threading.RLock()
     @property
+
     def version(self) -> int:
         with self._lock:
             return self._version
+
     def get(self, key: str, default: Any = None) -> Any:
         require_non_empty_string(key, "state key")
         with self._lock:
             if key not in self._data:
                 return safe_copy(default)
             return safe_copy(self._data[key])
+
     def exists(self, key: str) -> bool:
         with self._lock:
             return key in self._data
+
     def set(self, key: str, value: Any) -> int:
         require_non_empty_string(key, "state key")
         normalized = normalize_json(
@@ -1305,6 +1511,7 @@ class ExecutionState:
             self._data = candidate
             self._version += 1
             return size
+
     def update(self, values: Mapping[str, Any]) -> int:
         require_mapping(values, "values")
         normalized = normalize_json(
@@ -1322,6 +1529,7 @@ class ExecutionState:
             self._data = candidate
             self._version += 1
             return size
+
     def delete(self, key: str) -> bool:
         with self._lock:
             if key not in self._data:
@@ -1336,16 +1544,20 @@ class ExecutionState:
             self._data = candidate
             self._version += 1
             return True
+
     def clear(self) -> None:
         with self._lock:
             if self._data:
                 self._data = {}
                 self._version += 1
+
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             return safe_copy(self._data)
+
     def fingerprint(self) -> str:
         return json_fingerprint(self.snapshot())
+
     def compare_and_set(
         self,
         key: str,
@@ -1371,6 +1583,7 @@ class ExecutionState:
             self._data = candidate
             self._version += 1
             return True
+
     def transaction(
         self,
         updates: Mapping[str, Any],
@@ -1406,6 +1619,8 @@ class ExecutionState:
 # 17. EXECUTION METADATA
 # ============================================================================
 @dataclass
+
+
 class ExecutionMetadata:
     """
     Metadata associated with an execution.
@@ -1423,6 +1638,7 @@ class ExecutionMetadata:
     tags: list[str] = field(default_factory=list)
     labels: dict[str, str] = field(default_factory=dict)
     attributes: dict[str, Any] = field(default_factory=dict)
+
     def set_attribute(
         self,
         key: str,
@@ -1431,6 +1647,7 @@ class ExecutionMetadata:
         require_non_empty_string(key, "attribute key")
         normalized = normalize_json(value)
         self.attributes[key] = normalized
+
     def set_label(
         self,
         key: str,
@@ -1439,10 +1656,12 @@ class ExecutionMetadata:
         require_non_empty_string(key, "label key")
         require_non_empty_string(value, "label value")
         self.labels[key] = value
+
     def add_tag(self, tag: str) -> None:
         require_non_empty_string(tag, "tag")
         if tag not in self.tags:
             self.tags.append(tag)
+
     def snapshot(self) -> dict[str, Any]:
         return {
             "created_at": self.created_at,
@@ -1461,6 +1680,8 @@ class ExecutionMetadata:
 # 18. EXECUTION RESULT
 # ============================================================================
 @dataclass(frozen=True)
+
+
 class ExecutionResult:
     """
     Final execution outcome.
@@ -1478,13 +1699,16 @@ class ExecutionResult:
     event_count: int = 0
     state_fingerprint: str | None = None
     @property
+
     def output(self) -> Any:
         if self.output_json is None:
             return None
         return json.loads(self.output_json)
     @property
+
     def successful(self) -> bool:
         return self.status == RunStatus.PASSED
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "run_id": self.run_id,
@@ -1502,6 +1726,8 @@ class ExecutionResult:
 # ============================================================================
 # 19. EXECUTION CONTEXT
 # ============================================================================
+
+
 class ExecutionContext:
     """
     Shared runtime context for one agent execution.
@@ -1517,6 +1743,7 @@ class ExecutionContext:
         - Nested execution support
     Tool interception is attached in a later implementation part.
     """
+
     def __init__(
         self,
         *,
@@ -1579,22 +1806,28 @@ class ExecutionContext:
     # Properties
     # ------------------------------------------------------------------
     @property
+
     def run_id(self) -> str:
         return self.identity.run_id
     @property
+
     def test_id(self) -> str:
         return self.identity.test_id
     @property
+
     def status(self) -> RunStatus:
         return self.lifecycle.status
     @property
+
     def finished(self) -> bool:
         return self.lifecycle.terminal
     @property
+
     def children(self) -> tuple["ExecutionContext", ...]:
         with self._lock:
             return tuple(self._children)
     @property
+
     def duration_seconds(self) -> float:
         if self.started_monotonic is None:
             return 0.0
@@ -1610,6 +1843,7 @@ class ExecutionContext:
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
+
     def initialize(self) -> None:
         with self._lock:
             if self.status != RunStatus.CREATED:
@@ -1625,6 +1859,7 @@ class ExecutionContext:
                 EventType.RUN_INITIALIZED,
                 {"run_id": self.run_id},
             )
+
     def start(self) -> None:
         with self._lock:
             if self.status == RunStatus.CREATED:
@@ -1644,12 +1879,14 @@ class ExecutionContext:
                     "test_id": self.test_id,
                 },
             )
+
     def begin_verification(self) -> None:
         with self._lock:
             self.lifecycle.transition(
                 RunStatus.VERIFYING,
                 "Agent execution completed",
             )
+
     def finish(
         self,
         status: RunStatus,
@@ -1693,6 +1930,7 @@ class ExecutionContext:
                     "duration_seconds": self.duration_seconds,
                 },
             )
+
     def fail(
         self,
         error: Exception | str,
@@ -1716,6 +1954,7 @@ class ExecutionContext:
     # ------------------------------------------------------------------
     # Cancellation and limits
     # ------------------------------------------------------------------
+
     def cancel(
         self,
         reason: str = "Execution cancelled",
@@ -1730,6 +1969,7 @@ class ExecutionContext:
                     reason=reason,
                     failure_kind=FailureKind.CANCELLED,
                 )
+
     def check_health(self) -> None:
         self.cancellation.raise_if_cancelled()
         self.resources.check_deadline()
@@ -1740,6 +1980,7 @@ class ExecutionContext:
     # ------------------------------------------------------------------
     # State operations
     # ------------------------------------------------------------------
+
     def set_state(
         self,
         key: str,
@@ -1749,12 +1990,14 @@ class ExecutionContext:
         size = self.state.set(key, value)
         self.resources.update_state_size(size)
         return size
+
     def get_state(
         self,
         key: str,
         default: Any = None,
     ) -> Any:
         return self.state.get(key, default)
+
     def update_state(
         self,
         values: Mapping[str, Any],
@@ -1766,6 +2009,7 @@ class ExecutionContext:
     # ------------------------------------------------------------------
     # Event recording
     # ------------------------------------------------------------------
+
     def record_event(
         self,
         event_type: EventType,
@@ -1782,6 +2026,7 @@ class ExecutionContext:
     # ------------------------------------------------------------------
     # Nested executions
     # ------------------------------------------------------------------
+
     def create_child(
         self,
         test_id: str,
@@ -1803,6 +2048,7 @@ class ExecutionContext:
         except Exception:
             self.resources.exit_depth()
             raise
+
     def release_child(
         self,
         child: "ExecutionContext",
@@ -1818,6 +2064,7 @@ class ExecutionContext:
     # ------------------------------------------------------------------
     # Final result
     # ------------------------------------------------------------------
+
     def result(self) -> ExecutionResult:
         if not self.lifecycle.terminal:
             raise ExecutionError(
@@ -1845,6 +2092,7 @@ class ExecutionContext:
     # ------------------------------------------------------------------
     # Serialization
     # ------------------------------------------------------------------
+
     def snapshot(self) -> dict[str, Any]:
         return {
             "identity": self.identity.to_dict(),
@@ -1887,6 +2135,8 @@ class ExecutionContext:
 # PART 3: TOOL REGISTRY & INTERCEPTION ENGINE
 # ============================================================
 @dataclass(frozen=True)
+
+
 class ToolDefinition:
     name: str
     description: str
@@ -1897,6 +2147,7 @@ class ToolDefinition:
     version: str = "1.0.0"
     enabled: bool = True
     retry_safe: bool = False
+
     def __post_init__(self):
         validate_identifier(self.name, "tool name")
         if not callable(self.handler):
@@ -1930,6 +2181,7 @@ class ToolDefinition:
             "tags",
             tuple(str(tag) for tag in self.tags)
         )
+
     def to_dict(self):
         return {
             "name": self.name,
@@ -1944,6 +2196,8 @@ class ToolDefinition:
             "retry_safe": self.retry_safe,
         }
 @dataclass(frozen=True)
+
+
 class ToolCallRequest:
     tool_name: str
     arguments: Mapping[str, Any]
@@ -1951,6 +2205,7 @@ class ToolCallRequest:
     agent_id: str = None
     run_id: str = None
     metadata: Mapping[str, Any] = None
+
     def __post_init__(self):
         validate_identifier(self.tool_name, "tool name")
         if self.call_id is None:
@@ -1965,6 +2220,7 @@ class ToolCallRequest:
             "metadata",
             normalize_json(dict(self.metadata or {}))
         )
+
     def to_dict(self):
         return {
             "call_id": self.call_id,
@@ -1975,6 +2231,8 @@ class ToolCallRequest:
             "metadata": safe_copy(dict(self.metadata)),
         }
 @dataclass(frozen=True)
+
+
 class ToolExecutionRecord:
     call_id: str
     tool_name: str
@@ -1988,6 +2246,7 @@ class ToolExecutionRecord:
     argument_fingerprint: str = None
     result_fingerprint: str = None
     metadata: Mapping[str, Any] = None
+
     def to_dict(self):
         started = self.started_at
         finished = self.finished_at
@@ -2010,6 +2269,8 @@ class ToolExecutionRecord:
             "metadata": safe_copy(dict(self.metadata or {})),
         }
 @dataclass(frozen=True)
+
+
 class ToolCallResult:
     success: bool
     call_id: str
@@ -2022,6 +2283,7 @@ class ToolCallResult:
     failure_phase: str = None
     execution_may_have_committed: bool = False
     retryable: bool = False
+
     def to_dict(self):
         return {
             "success": self.success,
@@ -2038,6 +2300,8 @@ class ToolCallResult:
             ),
             "retryable": self.retryable,
         }
+
+
 class ToolSchemaValidator:
     """
     Validates a practical subset of JSON Schema.
@@ -2061,6 +2325,7 @@ class ToolSchemaValidator:
         "null": type(None),
     }
     @classmethod
+
     def validate(cls, value, schema, path="$"):
         if not isinstance(schema, Mapping):
             raise ValidationError(
@@ -2103,6 +2368,7 @@ class ToolSchemaValidator:
             cls._validate_number(value, schema, path)
         return True
     @classmethod
+
     def _validate_object(cls, value, schema, path):
         required = schema.get("required", [])
         properties = schema.get("properties", {})
@@ -2127,6 +2393,7 @@ class ToolSchemaValidator:
             elif isinstance(allow_extra, Mapping):
                 cls.validate(item, allow_extra, child_path)
     @classmethod
+
     def _validate_array(cls, value, schema, path):
         minimum = schema.get("minItems")
         maximum = schema.get("maxItems")
@@ -2143,6 +2410,7 @@ class ToolSchemaValidator:
             for index, item in enumerate(value):
                 cls.validate(item, item_schema, f"{path}[{index}]")
     @classmethod
+
     def _validate_string(cls, value, schema, path):
         minimum = schema.get("minLength")
         maximum = schema.get("maxLength")
@@ -2160,6 +2428,7 @@ class ToolSchemaValidator:
                 f"{path}: string does not match required pattern"
             )
     @classmethod
+
     def _validate_number(cls, value, schema, path):
         minimum = schema.get("minimum")
         maximum = schema.get("maximum")
@@ -2171,6 +2440,8 @@ class ToolSchemaValidator:
             raise ValidationError(
                 f"{path}: value exceeds maximum {maximum}"
             )
+
+
 class ToolRegistry:
     """
     Thread-safe registry for agent tools.
@@ -2178,14 +2449,17 @@ class ToolRegistry:
     validation, policy checks and audit capture use the same
     source of truth.
     """
+
     def __init__(self):
         self._tools = {}
         self._lock = threading.RLock()
         self._revision = 0
     @property
+
     def revision(self):
         with self._lock:
             return self._revision
+
     def register(
         self,
         name,
@@ -2219,6 +2493,7 @@ class ToolRegistry:
             self._tools[name] = definition
             self._revision += 1
         return definition
+
     def unregister(self, name):
         with self._lock:
             if name not in self._tools:
@@ -2228,6 +2503,7 @@ class ToolRegistry:
             definition = self._tools.pop(name)
             self._revision += 1
             return definition
+
     def get(self, name):
         with self._lock:
             definition = self._tools.get(name)
@@ -2240,9 +2516,11 @@ class ToolRegistry:
                     f"Tool '{name}' is disabled"
                 )
             return definition
+
     def exists(self, name):
         with self._lock:
             return name in self._tools
+
     def list_tools(self, include_disabled=False):
         with self._lock:
             definitions = list(self._tools.values())
@@ -2251,16 +2529,20 @@ class ToolRegistry:
                     tool for tool in definitions if tool.enabled
                 ]
             return [tool.to_dict() for tool in definitions]
+
     def names(self):
         with self._lock:
             return tuple(self._tools.keys())
+
     def count(self):
         with self._lock:
             return len(self._tools)
+
     def clear(self):
         with self._lock:
             self._tools.clear()
             self._revision += 1
+
     def snapshot(self):
         with self._lock:
             return {
@@ -2268,6 +2550,8 @@ class ToolRegistry:
                 "tool_count": len(self._tools),
                 "tools": self.list_tools(include_disabled=True),
             }
+
+
 class ToolMiddleware:
     """
     Middleware interface.
@@ -2282,12 +2566,17 @@ class ToolMiddleware:
         May return a replacement output.
         Returning None preserves the original error.
     """
+
     def before_call(self, request, definition):
         return None
+
     def after_call(self, request, definition, output):
         return None
+
     def on_error(self, request, definition, error):
         return None
+
+
 class ToolInterceptor:
     """
     Central execution gateway for registered tools.
@@ -2304,6 +2593,7 @@ class ToolInterceptor:
     This is the foundation for future policy enforcement,
     replay, chaos injection and action-integrity verification.
     """
+
     def __init__(
         self,
         registry,
@@ -2335,7 +2625,6 @@ class ToolInterceptor:
             raise ConfigurationError(
                 "action_guard must be an ActionIntegrityGuard or None"
             )
-
         self.strict = strict
         self.action_guard = action_guard
         self._middleware = list(middleware or ())
@@ -2343,6 +2632,7 @@ class ToolInterceptor:
         self._lock = threading.RLock()
         self._call_counter = AtomicCounter()
         self._active_calls = set()
+
     def add_middleware(self, middleware):
         if not isinstance(middleware, ToolMiddleware):
             raise ConfigurationError(
@@ -2350,12 +2640,14 @@ class ToolInterceptor:
             )
         with self._lock:
             self._middleware.append(middleware)
+
     def remove_middleware(self, middleware):
         with self._lock:
             if middleware not in self._middleware:
                 return False
             self._middleware.remove(middleware)
             return True
+
     def _check_call_limit(self):
         with self._lock:
             current = self._call_counter.get()
@@ -2364,6 +2656,7 @@ class ToolInterceptor:
                     f"Maximum tool call limit exceeded: {self.max_calls}"
                 )
             return self._call_counter.increment()
+
     def _validate_arguments(self, arguments, definition):
         normalized = normalize_json(dict(arguments or {}))
         ToolSchemaValidator.validate(
@@ -2371,6 +2664,7 @@ class ToolInterceptor:
             definition.input_schema,
         )
         return normalized
+
     def _run_before_hooks(self, request, definition, arguments):
         current_arguments = safe_copy(arguments)
         with self._lock:
@@ -2413,6 +2707,7 @@ class ToolInterceptor:
                     definition.input_schema,
                 )
         return current_arguments
+
     def _run_after_hooks(self, request, definition, output):
         current_output = output
         with self._lock:
@@ -2426,6 +2721,7 @@ class ToolInterceptor:
             if modified is not None:
                 current_output = normalize_json(modified)
         return current_output
+
     def _run_error_hooks(self, request, definition, error):
         with self._lock:
             middleware = list(self._middleware)
@@ -2442,6 +2738,7 @@ class ToolInterceptor:
                 if self.strict:
                     raise
         return None
+
     def _make_record(
         self,
         request,
@@ -2485,9 +2782,11 @@ class ToolInterceptor:
             result_fingerprint=output_hash,
             metadata=metadata or {},
         )
+
     def _store_record(self, record):
         with self._lock:
             self._records.append(record)
+
     def execute(self, request, context=None):
         """
         Execute one tool call with explicit execution-phase tracking.
@@ -2559,7 +2858,6 @@ class ToolInterceptor:
                 roles = meta.get("principal_roles", ())
                 if isinstance(roles, list):
                     roles = tuple(roles)
-
                 action_meta = {
                     k: v for k, v in meta.items()
                     if k not in {
@@ -2568,7 +2866,6 @@ class ToolInterceptor:
                         "resource",
                     }
                 }
-
                 action_request = ActionRequest(
                     tool_name=request.tool_name,
                     arguments=arguments,
@@ -2581,7 +2878,6 @@ class ToolInterceptor:
                     action_id=request.call_id,
                     metadata=action_meta,
                 )
-
                 failure_phase = "authorization"
 
                 def invoke_guarded_handler(**handler_arguments):
@@ -2589,7 +2885,6 @@ class ToolInterceptor:
                     handler_started = True
                     failure_phase = "handler"
                     return definition.handler(**handler_arguments)
-
                 output = self.action_guard.execute(
                     action_request,
                     invoke_guarded_handler,
@@ -2713,6 +3008,7 @@ class ToolInterceptor:
         finally:
             with self._lock:
                 self._active_calls.discard(request.call_id)
+
     def execute_or_raise(self, request, context=None):
         result = self.execute(request, context=context)
         if not result.success:
@@ -2720,6 +3016,7 @@ class ToolInterceptor:
                 f"Tool '{result.tool_name}' failed: {result.error}"
             )
         return result.output
+
     def records(self, tool_name=None, status=None):
         with self._lock:
             records = list(self._records)
@@ -2734,21 +3031,25 @@ class ToolInterceptor:
                 if record.status == status
             ]
         return [record.to_dict() for record in records]
+
     def record_count(self):
         with self._lock:
             return len(self._records)
+
     def successful_count(self):
         with self._lock:
             return sum(
                 1 for record in self._records
                 if record.status in ("success", "recovered")
             )
+
     def failed_count(self):
         with self._lock:
             return sum(
                 1 for record in self._records
                 if record.status == "failed"
             )
+
     def reset(self):
         with self._lock:
             if self._active_calls:
@@ -2757,6 +3058,7 @@ class ToolInterceptor:
                 )
             self._records.clear()
             self._call_counter = AtomicCounter()
+
     def snapshot(self):
         with self._lock:
             return {
@@ -2778,6 +3080,8 @@ class ToolInterceptor:
 # PART 4A: POLICY ENGINE
 # ============================================================
 @dataclass(frozen=True)
+
+
 class PolicyRule:
     rule_id: str
     name: str
@@ -2791,6 +3095,7 @@ class PolicyRule:
     enabled: bool = True
     require_approval: bool = False
     tags: tuple = ()
+
     def __post_init__(self):
         validate_identifier(self.rule_id, "policy rule id")
         effect = str(self.effect).lower()
@@ -2808,6 +3113,7 @@ class PolicyRule:
             "conditions",
             normalize_json(dict(self.conditions or {})),
         )
+
     def to_dict(self):
         return {
             "rule_id": self.rule_id,
@@ -2824,6 +3130,8 @@ class PolicyRule:
             "tags": list(self.tags),
         }
 @dataclass(frozen=True)
+
+
 class PolicyDecision:
     allowed: bool
     effect: str
@@ -2832,6 +3140,7 @@ class PolicyDecision:
     requires_approval: bool = False
     evaluated_at: str = None
     metadata: Mapping[str, Any] = None
+
     def to_dict(self):
         return {
             "allowed": self.allowed,
@@ -2842,6 +3151,8 @@ class PolicyDecision:
             "evaluated_at": self.evaluated_at,
             "metadata": safe_copy(dict(self.metadata or {})),
         }
+
+
 class PolicyConditionEvaluator:
     """
     Evaluates deterministic conditions against a context.
@@ -2874,6 +3185,7 @@ class PolicyConditionEvaluator:
         "ends_with",
     }
     @staticmethod
+
     def resolve_path(data, path):
         current = data
         if not path:
@@ -2892,6 +3204,7 @@ class PolicyConditionEvaluator:
                 return None, False
         return current, True
     @classmethod
+
     def evaluate_one(cls, condition, data):
         if not isinstance(condition, Mapping):
             raise PolicyEvaluationError(
@@ -2944,6 +3257,7 @@ class PolicyConditionEvaluator:
             return False
         return False
     @classmethod
+
     def evaluate(cls, conditions, data, mode="all"):
         if not conditions:
             return True
@@ -2964,6 +3278,8 @@ class PolicyConditionEvaluator:
         raise PolicyEvaluationError(
             "Condition mode must be 'all' or 'any'"
         )
+
+
 class PolicyEngine:
     """
     Deterministic policy evaluation.
@@ -2972,6 +3288,7 @@ class PolicyEngine:
         default_effect is explicitly configured as 'allow'.
     Explicit deny rules take precedence over allow rules.
     """
+
     def __init__(self, default_effect="deny"):
         default_effect = str(default_effect).lower()
         if default_effect not in ("allow", "deny"):
@@ -2984,9 +3301,11 @@ class PolicyEngine:
         self._revision = 0
         self._decisions = []
     @property
+
     def revision(self):
         with self._lock:
             return self._revision
+
     def add_rule(self, rule):
         if not isinstance(rule, PolicyRule):
             raise ConfigurationError(
@@ -3000,6 +3319,7 @@ class PolicyEngine:
             self._rules[rule.rule_id] = rule
             self._revision += 1
         return rule
+
     def update_rule(self, rule):
         if not isinstance(rule, PolicyRule):
             raise ConfigurationError(
@@ -3013,6 +3333,7 @@ class PolicyEngine:
             self._rules[rule.rule_id] = rule
             self._revision += 1
         return rule
+
     def remove_rule(self, rule_id):
         with self._lock:
             if rule_id not in self._rules:
@@ -3020,6 +3341,7 @@ class PolicyEngine:
             del self._rules[rule_id]
             self._revision += 1
             return True
+
     def list_rules(self, include_disabled=False):
         with self._lock:
             rules = list(self._rules.values())
@@ -3028,6 +3350,7 @@ class PolicyEngine:
         rules.sort(key=lambda item: (item.priority, item.rule_id))
         return [rule.to_dict() for rule in rules]
     @staticmethod
+
     def _principal_matches(rule, principal):
         principal = principal or {}
         if rule.roles:
@@ -3052,8 +3375,10 @@ class PolicyEngine:
                 return False
         return True
     @staticmethod
+
     def _tool_matches(rule, tool_name):
         return not rule.tool_names or tool_name in rule.tool_names
+
     def evaluate(
         self,
         tool_name,
@@ -3163,6 +3488,7 @@ class PolicyEngine:
         with self._lock:
             self._decisions.append(decision)
         return decision
+
     def enforce(self, tool_name, arguments, principal=None, metadata=None):
         decision = self.evaluate(
             tool_name=tool_name,
@@ -3181,9 +3507,11 @@ class PolicyEngine:
                 decision.reason,
             )
         return decision
+
     def decisions(self):
         with self._lock:
             return [item.to_dict() for item in self._decisions]
+
     def snapshot(self):
         with self._lock:
             return {
@@ -3196,6 +3524,8 @@ class PolicyEngine:
                     item.to_dict() for item in self._decisions
                 ],
             }
+
+
 class PolicyMiddleware(ToolMiddleware):
     """
     Connects PolicyEngine to ToolInterceptor.
@@ -3209,12 +3539,14 @@ class PolicyMiddleware(ToolMiddleware):
     If principal is missing, the policy engine evaluates
     the call with an empty principal.
     """
+
     def __init__(self, policy_engine):
         if not isinstance(policy_engine, PolicyEngine):
             raise ConfigurationError(
                 "PolicyMiddleware requires a PolicyEngine"
             )
         self.policy_engine = policy_engine
+
     def before_call(self, request, definition):
         metadata = dict(request.metadata or {})
         principal = metadata.get("principal", {})
@@ -3229,6 +3561,8 @@ class PolicyMiddleware(ToolMiddleware):
 # PART 4B: DETERMINISTIC ASSERTION ENGINE
 # ============================================================
 @dataclass(frozen=True)
+
+
 class AssertionDefinition:
     assertion_id: str
     name: str
@@ -3239,6 +3573,7 @@ class AssertionDefinition:
     severity: str = "error"
     description: str = ""
     enabled: bool = True
+
     def __post_init__(self):
         validate_identifier(
             self.assertion_id,
@@ -3265,6 +3600,7 @@ class AssertionDefinition:
             "expected",
             normalize_json(self.expected),
         )
+
     def to_dict(self):
         return {
             "assertion_id": self.assertion_id,
@@ -3278,6 +3614,8 @@ class AssertionDefinition:
             "enabled": self.enabled,
         }
 @dataclass(frozen=True)
+
+
 class AssertionResult:
     assertion_id: str
     name: str
@@ -3292,6 +3630,7 @@ class AssertionResult:
     severity: str = "error"
     evaluated_at: str = None
     duration_seconds: float = 0.0
+
     def to_dict(self):
         return {
             "assertion_id": self.assertion_id,
@@ -3309,6 +3648,8 @@ class AssertionResult:
             "duration_seconds": self.duration_seconds,
         }
 @dataclass(frozen=True)
+
+
 class AssertionReport:
     report_id: str
     total: int
@@ -3322,8 +3663,10 @@ class AssertionReport:
     finished_at: str
     duration_seconds: float
     @property
+
     def success(self):
         return self.error_failures == 0
+
     def to_dict(self):
         return {
             "report_id": self.report_id,
@@ -3342,6 +3685,8 @@ class AssertionReport:
             "finished_at": self.finished_at,
             "duration_seconds": self.duration_seconds,
         }
+
+
 class AssertionEvaluator:
     """
     Evaluates one deterministic assertion.
@@ -3384,6 +3729,7 @@ class AssertionEvaluator:
         "null": type(None),
     }
     @classmethod
+
     def evaluate(cls, actual, exists, operator, expected):
         if operator not in cls.OPERATORS:
             raise TestDefinitionError(
@@ -3455,6 +3801,8 @@ class AssertionEvaluator:
         except (TypeError, ValueError, KeyError, AttributeError):
             return False
         return False
+
+
 class AssertionEngine:
     """
     Executes assertion definitions against captured execution data.
@@ -3468,10 +3816,12 @@ class AssertionEngine:
         }
     An ExecutionContext can also be supplied directly.
     """
+
     def __init__(self):
         self._definitions = {}
         self._reports = []
         self._lock = threading.RLock()
+
     def add(self, assertion):
         if not isinstance(assertion, AssertionDefinition):
             raise TestDefinitionError(
@@ -3484,12 +3834,15 @@ class AssertionEngine:
                 )
             self._definitions[assertion.assertion_id] = assertion
         return assertion
+
     def remove(self, assertion_id):
         with self._lock:
             return self._definitions.pop(assertion_id, None) is not None
+
     def clear(self):
         with self._lock:
             self._definitions.clear()
+
     def definitions(self, include_disabled=False):
         with self._lock:
             definitions = list(self._definitions.values())
@@ -3499,6 +3852,7 @@ class AssertionEngine:
             ]
         return [item.to_dict() for item in definitions]
     @staticmethod
+
     def _build_execution_data(execution):
         if isinstance(execution, ExecutionContext):
             state = execution.state.snapshot()
@@ -3527,6 +3881,7 @@ class AssertionEngine:
             "context": normalized.get("context", {}),
             "metadata": normalized.get("metadata", {}),
         }
+
     def _evaluate_definition(self, definition, execution_data):
         started = time.monotonic()
         source_data = execution_data.get(
@@ -3578,6 +3933,7 @@ class AssertionEngine:
             evaluated_at=utc_now().isoformat(),
             duration_seconds=duration,
         )
+
     def run(self, execution, assertions=None):
         started_at = utc_now()
         started_monotonic = time.monotonic()
@@ -3660,17 +4016,20 @@ class AssertionEngine:
         with self._lock:
             self._reports.append(report)
         return report
+
     def reports(self):
         with self._lock:
             return [
                 report.to_dict()
                 for report in self._reports
             ]
+
     def latest_report(self):
         with self._lock:
             if not self._reports:
                 return None
             return self._reports[-1].to_dict()
+
     def snapshot(self):
         with self._lock:
             return {
@@ -3690,8 +4049,11 @@ class AssertionEngine:
 # ============================================================
 # PART 5A: ADVANCED FAILURE & CHAOS TESTING
 # ============================================================
+
+
 class ChaosInjectedFailure(ExecutionError):
     """Raised when a configured chaos fault interrupts execution."""
+
     def __init__(
         self,
         fault_type: str,
@@ -3707,6 +4069,8 @@ class ChaosInjectedFailure(ExecutionError):
             f"'{rule_id}' during {execution_phase}: {message}"
         )
 @dataclass(frozen=True)
+
+
 class ChaosFaultRule:
     rule_id: str
     name: str
@@ -3718,6 +4082,7 @@ class ChaosFaultRule:
     exception_message: str = "Injected chaos failure"
     enabled: bool = True
     metadata: Mapping[str, Any] = field(default_factory=dict)
+
     def __post_init__(self):
         require_non_empty_string(self.rule_id, "rule_id")
         require_non_empty_string(self.name, "name")
@@ -3774,6 +4139,7 @@ class ChaosFaultRule:
             raise ConfigurationError("enabled must be a boolean")
         if not isinstance(self.metadata, Mapping):
             raise ConfigurationError("metadata must be a mapping")
+
     def to_dict(self):
         return {
             "rule_id": self.rule_id,
@@ -3788,6 +4154,8 @@ class ChaosFaultRule:
             "metadata": safe_copy(dict(self.metadata)),
         }
 @dataclass(frozen=True)
+
+
 class ChaosDecision:
     triggered: bool
     rule_id: str | None
@@ -3798,6 +4166,7 @@ class ChaosDecision:
     reason: str
     delay_seconds: float = 0.0
     metadata: Mapping[str, Any] = field(default_factory=dict)
+
     def to_dict(self):
         return {
             "triggered": self.triggered,
@@ -3811,6 +4180,8 @@ class ChaosDecision:
             "metadata": safe_copy(dict(self.metadata)),
         }
 @dataclass(frozen=True)
+
+
 class ChaosEvent:
     event_id: str
     rule_id: str
@@ -3820,6 +4191,7 @@ class ChaosEvent:
     phase: str
     occurred_at: str
     details: Mapping[str, Any] = field(default_factory=dict)
+
     def to_dict(self):
         return {
             "event_id": self.event_id,
@@ -3831,6 +4203,8 @@ class ChaosEvent:
             "occurred_at": self.occurred_at,
             "details": safe_copy(dict(self.details)),
         }
+
+
 class ChaosEngine:
     """
     Deterministic, rule-based fault injection engine.
@@ -3839,6 +4213,7 @@ class ChaosEngine:
     The engine does not independently execute tools. It returns
     decisions that an execution adapter can apply around a call.
     """
+
     def __init__(
         self,
         enabled: bool = True,
@@ -3875,6 +4250,7 @@ class ChaosEngine:
         self._trigger_counts = {}
         self._events = []
         self._lock = threading.RLock()
+
     def add_rule(self, rule: ChaosFaultRule):
         if not isinstance(rule, ChaosFaultRule):
             raise ValidationError("Expected ChaosFaultRule")
@@ -3888,6 +4264,7 @@ class ChaosEngine:
             self._rules[rule.rule_id] = rule
             self._trigger_counts[rule.rule_id] = 0
         return rule
+
     def remove_rule(self, rule_id: str):
         with self._lock:
             if rule_id not in self._rules:
@@ -3895,20 +4272,24 @@ class ChaosEngine:
             del self._rules[rule_id]
             self._trigger_counts.pop(rule_id, None)
             return True
+
     def get_rule(self, rule_id: str):
         with self._lock:
             return self._rules.get(rule_id)
+
     def rules(self):
         with self._lock:
             return [
                 rule.to_dict()
                 for rule in self._rules.values()
             ]
+
     def set_enabled(self, enabled: bool):
         if not isinstance(enabled, bool):
             raise ValidationError("enabled must be a boolean")
         with self._lock:
             self.enabled = enabled
+
     def _matches_tool(
         self,
         rule: ChaosFaultRule,
@@ -3918,6 +4299,7 @@ class ChaosEngine:
             not rule.tool_names
             or tool_name in rule.tool_names
         )
+
     def _probability_matches(
         self,
         rule: ChaosFaultRule,
@@ -3934,6 +4316,7 @@ class ChaosEngine:
         number = int.from_bytes(digest[:8], "big")
         normalized = number / float(2**64)
         return normalized < rule.probability
+
     def _record_event(
         self,
         rule: ChaosFaultRule,
@@ -3972,6 +4355,7 @@ class ChaosEngine:
             self._events.append(event)
             self._trigger_counts[rule.rule_id] = trigger_number
             return event
+
     def evaluate(
         self,
         tool_name: str,
@@ -4045,6 +4429,7 @@ class ChaosEngine:
             phase,
             "No matching chaos rule",
         )
+
     def apply_before(
         self,
         tool_name: str,
@@ -4075,6 +4460,7 @@ class ChaosEngine:
                 "before",
             )
         return decision
+
     def apply_after(
         self,
         tool_name: str,
@@ -4114,6 +4500,7 @@ class ChaosEngine:
                 "_chaos_rule_id": decision.rule_id,
             }, decision
         return output, decision
+
     def events(self, limit: int | None = None):
         with self._lock:
             items = list(self._events)
@@ -4122,15 +4509,18 @@ class ChaosEngine:
                 raise ValidationError("limit cannot be negative")
             items = items[-limit:] if limit else []
         return [event.to_dict() for event in items]
+
     def trigger_counts(self):
         with self._lock:
             return dict(self._trigger_counts)
+
     def reset(self, clear_events: bool = True):
         with self._lock:
             for rule_id in self._trigger_counts:
                 self._trigger_counts[rule_id] = 0
             if clear_events:
                 self._events.clear()
+
     def snapshot(self):
         with self._lock:
             return {
@@ -4152,6 +4542,8 @@ class ChaosEngine:
 # PART 5B: RETRIES, IDEMPOTENCY & RECOVERY VERIFICATION
 # ============================================================
 @dataclass(frozen=True)
+
+
 class RetryPolicy:
     max_attempts: int = 3
     initial_delay_seconds: float = 0.25
@@ -4160,6 +4552,7 @@ class RetryPolicy:
     jitter_ratio: float = 0.0
     retry_on: tuple[type[BaseException], ...] = (Exception,)
     retry_uncertain_operations: bool = False
+
     def __post_init__(self):
         if (
             isinstance(self.max_attempts, bool)
@@ -4204,6 +4597,7 @@ class RetryPolicy:
                 raise ConfigurationError(
                     "retry_on entries must be exception classes"
                 )
+
     def delay_for_attempt(self, failed_attempt: int, rng=None):
         if (
             isinstance(failed_attempt, bool)
@@ -4226,6 +4620,8 @@ class RetryPolicy:
             )
         return min(delay, self.max_delay_seconds)
 @dataclass(frozen=True)
+
+
 class RetryAttempt:
     attempt_number: int
     started_at: str
@@ -4234,6 +4630,7 @@ class RetryAttempt:
     error: str | None = None
     delay_before_next: float = 0.0
     duration_seconds: float = 0.0
+
     def to_dict(self):
         return {
             "attempt_number": self.attempt_number,
@@ -4245,6 +4642,8 @@ class RetryAttempt:
             "duration_seconds": self.duration_seconds,
         }
 @dataclass(frozen=True)
+
+
 class RetryResult:
     success: bool
     output: Any
@@ -4254,6 +4653,7 @@ class RetryResult:
     total_duration_seconds: float
     retry_exhausted: bool = False
     uncertain: bool = False
+
     def to_dict(self):
         return {
             "success": self.success,
@@ -4265,8 +4665,11 @@ class RetryResult:
             "retry_exhausted": self.retry_exhausted,
             "uncertain": self.uncertain,
         }
+
+
 class RetryExecutor:
     """Executes an operation with bounded retries and backoff."""
+
     def __init__(
         self,
         policy: RetryPolicy | None = None,
@@ -4277,6 +4680,7 @@ class RetryExecutor:
         self._lock = threading.RLock()
         self._history: list[RetryResult] = []
     @staticmethod
+
     def _is_uncertain(error: BaseException) -> bool:
         """
         Determines whether an operation may have committed
@@ -4294,6 +4698,7 @@ class RetryExecutor:
             return error.execution_phase == "after"
         return False
     @staticmethod
+
     def _is_retryable(
         error: Exception,
         policy: RetryPolicy,
@@ -4323,6 +4728,7 @@ class RetryExecutor:
         if uncertain:
             return False
         return True
+
     def execute(
         self,
         operation: Callable[[], Any],
@@ -4429,6 +4835,7 @@ class RetryExecutor:
         with self._lock:
             self._history.append(result)
         return result
+
     def history(
         self,
         limit: int | None = None,
@@ -4445,6 +4852,7 @@ class RetryExecutor:
             item.to_dict()
             for item in items
         ]
+
     def snapshot(self):
         with self._lock:
             return {
@@ -4457,14 +4865,23 @@ class RetryExecutor:
 # ------------------------------------------------------------
 # IDEMPOTENCY
 # ------------------------------------------------------------
+
+
 class IdempotencyError(AgentIntegrityError):
     pass
+
+
 class IdempotencyConflict(IdempotencyError):
     pass
+
+
 class IdempotencyInProgress(IdempotencyError):
     pass
+
+
 class IdempotencyUncertain(IdempotencyError):
     """Raised when an operation may have committed."""
+
     def __init__(
         self,
         message: str,
@@ -4479,6 +4896,8 @@ class IdempotencyUncertain(IdempotencyError):
         self.retryable = False
         super().__init__(message)
 @dataclass(frozen=True)
+
+
 class IdempotencyResult:
     key: str
     status: str
@@ -4486,6 +4905,7 @@ class IdempotencyResult:
     replayed: bool = False
     fingerprint: str | None = None
     error: str | None = None
+
     def to_dict(self):
         return {
             "key": self.key,
@@ -4495,6 +4915,8 @@ class IdempotencyResult:
             "fingerprint": self.fingerprint,
             "error": self.error,
         }
+
+
 class IdempotencyStore:
     """
     Thread-safe in-memory idempotency coordinator.
@@ -4506,6 +4928,7 @@ class IdempotencyStore:
     This store is process-local. Production deployment will require
     durable shared storage and atomic database transactions.
     """
+
     def __init__(self, max_records: int = 100000):
         if (
             isinstance(max_records, bool)
@@ -4520,9 +4943,11 @@ class IdempotencyStore:
         self._lock = threading.RLock()
         self._condition = threading.Condition(self._lock)
     @staticmethod
+
     def _fingerprint(arguments: Any):
         return object_fingerprint(arguments)
     @staticmethod
+
     def _may_have_committed(error: BaseException) -> bool:
         if isinstance(error, IdempotencyUncertain):
             return True
@@ -4537,6 +4962,7 @@ class IdempotencyStore:
         if isinstance(error, ChaosInjectedFailure):
             return error.execution_phase == "after"
         return False
+
     def execute_once(
         self,
         key: str,
@@ -4671,6 +5097,7 @@ class IdempotencyStore:
                     original_error=error,
                 ) from error
             raise
+
     def resolve_uncertain(
         self,
         key: str,
@@ -4770,12 +5197,14 @@ class IdempotencyStore:
             self._records[key] = updated_record
             self._condition.notify_all()
             return result
+
     def get(self, key: str):
         with self._lock:
             record = self._records.get(key)
             if record is None:
                 return None
             return safe_copy(record)
+
     def records(self, status: str | None = None):
         with self._lock:
             items = list(self._records.values())
@@ -4785,6 +5214,7 @@ class IdempotencyStore:
                 if item["status"] == status
             ]
         return [safe_copy(item) for item in items]
+
     def snapshot(self):
         with self._condition:
             records = [
@@ -4809,17 +5239,22 @@ class IdempotencyStore:
 # RECOVERY VERIFICATION
 # ------------------------------------------------------------
 @dataclass(frozen=True)
+
+
 class RecoveryCheck:
     check_id: str
     name: str
     predicate: Callable[[Mapping[str, Any]], bool]
     description: str = ""
     required: bool = True
+
     def __post_init__(self):
         require_non_empty_string(self.check_id, "check_id")
         require_non_empty_string(self.name, "name")
         require_callable(self.predicate, "predicate")
 @dataclass(frozen=True)
+
+
 class RecoveryCheckResult:
     check_id: str
     name: str
@@ -4827,6 +5262,7 @@ class RecoveryCheckResult:
     required: bool
     message: str
     evaluated_at: str
+
     def to_dict(self):
         return {
             "check_id": self.check_id,
@@ -4837,6 +5273,8 @@ class RecoveryCheckResult:
             "evaluated_at": self.evaluated_at,
         }
 @dataclass(frozen=True)
+
+
 class RecoveryReport:
     report_id: str
     success: bool
@@ -4848,6 +5286,7 @@ class RecoveryReport:
     started_at: str
     finished_at: str
     duration_seconds: float
+
     def to_dict(self):
         return {
             "report_id": self.report_id,
@@ -4864,15 +5303,19 @@ class RecoveryReport:
             "finished_at": self.finished_at,
             "duration_seconds": self.duration_seconds,
         }
+
+
 class RecoveryVerifier:
     """
     Evaluates whether a system snapshot satisfies recovery conditions.
     A recovery check receives the complete snapshot and returns bool.
     """
+
     def __init__(self):
         self._checks: dict[str, RecoveryCheck] = {}
         self._reports: list[RecoveryReport] = []
         self._lock = threading.RLock()
+
     def add_check(self, check: RecoveryCheck):
         if not isinstance(check, RecoveryCheck):
             raise ValidationError("Expected RecoveryCheck")
@@ -4883,9 +5326,11 @@ class RecoveryVerifier:
                 )
             self._checks[check.check_id] = check
         return check
+
     def remove_check(self, check_id: str):
         with self._lock:
             return self._checks.pop(check_id, None) is not None
+
     def run(
         self,
         snapshot: Mapping[str, Any],
@@ -4941,6 +5386,7 @@ class RecoveryVerifier:
         with self._lock:
             self._reports.append(report)
         return report
+
     def reports(self, limit: int | None = None):
         with self._lock:
             items = list(self._reports)
@@ -4949,6 +5395,7 @@ class RecoveryVerifier:
                 raise ValidationError("limit cannot be negative")
             items = items[-limit:] if limit else []
         return [item.to_dict() for item in items]
+
     def snapshot(self):
         with self._lock:
             return {
@@ -4971,7 +5418,10 @@ class RecoveryVerifier:
 # ============================================================
 # PART 5C: RESILIENT TOOL EXECUTION PIPELINE
 # ============================================================
+
+
 class ToolCallFailed(ExecutionError):
+
     def __init__(
         self,
         tool_name: str,
@@ -4991,6 +5441,8 @@ class ToolCallFailed(ExecutionError):
             f"Tool '{tool_name}' failed: {reason}"
         )
 @dataclass(frozen=True)
+
+
 class ResilientExecutionReport:
     execution_id: str
     tool_name: str
@@ -5006,6 +5458,7 @@ class ResilientExecutionReport:
     started_at: str
     finished_at: str
     duration_seconds: float
+
     def to_dict(self):
         return {
             "execution_id": self.execution_id,
@@ -5026,6 +5479,8 @@ class ResilientExecutionReport:
             "finished_at": self.finished_at,
             "duration_seconds": self.duration_seconds,
         }
+
+
 class ResilientToolExecutor:
     """
     Combines:
@@ -5038,6 +5493,7 @@ class ResilientToolExecutor:
     An after-execution timeout is treated as uncertain and
     is never automatically retried by the default policy.
     """
+
     def __init__(
         self,
         interceptor: ToolInterceptor,
@@ -5061,6 +5517,7 @@ class ResilientToolExecutor:
         )
         self._history: list[ResilientExecutionReport] = []
         self._lock = threading.RLock()
+
     def _execute_attempt(
         self,
         request: ToolCallRequest,
@@ -5101,6 +5558,7 @@ class ResilientToolExecutor:
             "chaos_triggered": decision.triggered,
             "chaos_fault_type": decision.fault_type,
         }
+
     def execute(
         self,
         request: ToolCallRequest,
@@ -5121,6 +5579,7 @@ class ResilientToolExecutor:
         started_clock = monotonic_timestamp()
         idempotency_replayed = False
         idempotency_result = None
+
         def operation():
             nonlocal idempotency_replayed
             nonlocal idempotency_result
@@ -5175,6 +5634,7 @@ class ResilientToolExecutor:
         with self._lock:
             self._history.append(report)
         return report
+
     def history(self, limit: int | None = None):
         with self._lock:
             items = list(self._history)
@@ -5183,6 +5643,7 @@ class ResilientToolExecutor:
                 raise ValidationError("limit cannot be negative")
             items = items[-limit:] if limit else []
         return [item.to_dict() for item in items]
+
     def snapshot(self):
         with self._lock:
             return {
@@ -5205,6 +5666,8 @@ class ResilientToolExecutor:
                 "retries": self.retry_executor.snapshot(),
             }
 @dataclass(frozen=True)
+
+
 class ExecutionTimeoutReport:
     execution_id: str
     tool_name: str
@@ -5225,6 +5688,7 @@ class ExecutionTimeoutReport:
     idempotency_replayed: bool = False
     retry_exhausted: bool = False
     retry_records: tuple = ()
+
     def to_dict(self):
         return {
             "execution_id": self.execution_id,
@@ -5256,6 +5720,8 @@ class ExecutionTimeoutReport:
                 for record in self.retry_records
             ],
         }
+
+
 class ExecutionTimeoutExecutor:
     """
     Adds caller-side timeout reporting while tracking both
@@ -5264,6 +5730,7 @@ class ExecutionTimeoutExecutor:
     states. A worker can finish normally while its tool report
     indicates success=False.
     """
+
     def __init__(
         self,
         executor,
@@ -5309,6 +5776,7 @@ class ExecutionTimeoutExecutor:
         self._late_failures = 0
         self._late_unknown_outcomes = 0
     @staticmethod
+
     def _execution_success(result):
         """
         Return True/False when the execution report exposes
@@ -5320,10 +5788,12 @@ class ExecutionTimeoutExecutor:
             value = getattr(result, "success", None)
         return value if isinstance(value, bool) else None
     @staticmethod
+
     def _serialize_result(result):
         if callable(getattr(result, "to_dict", None)):
             return result.to_dict()
         return safe_copy(result)
+
     def _record_late_outcome_locked(self, worker):
         """
         Record a late execution outcome exactly once.
@@ -5343,6 +5813,7 @@ class ExecutionTimeoutExecutor:
             self._late_failures += 1
         else:
             self._late_unknown_outcomes += 1
+
     def _prune_workers_locked(self):
         # Keep completed execution history bounded.
         # Never discard a worker that is still running.
@@ -5358,6 +5829,7 @@ class ExecutionTimeoutExecutor:
             if completed_id is None:
                 break
             self._workers.pop(completed_id, None)
+
     def execute(self, request, *args, **kwargs):
         tool_name = getattr(request, "tool_name", None)
         if not isinstance(tool_name, str) or not tool_name:
@@ -5394,6 +5866,7 @@ class ExecutionTimeoutExecutor:
             "finished_at": None,
             "timed_out": False,
         }
+
         def worker():
             try:
                 result = self.executor.execute(
@@ -5492,6 +5965,7 @@ class ExecutionTimeoutExecutor:
             finished_at=utc_timestamp(),
             duration_seconds=duration,
         )
+
     def get_execution(self, execution_id):
         require_non_empty_string(
             execution_id,
@@ -5516,6 +5990,7 @@ class ExecutionTimeoutExecutor:
                 "started_at": worker["started_at"],
                 "finished_at": worker["finished_at"],
             }
+
     def history(self, limit=None):
         with self._guard:
             items = list(self._workers.values())
@@ -5545,6 +6020,7 @@ class ExecutionTimeoutExecutor:
                 }
                 for item in items
             ]
+
     def snapshot(self):
         with self._guard:
             workers = [
@@ -5574,6 +6050,8 @@ class ExecutionTimeoutExecutor:
                 "workers": workers,
             }
 @dataclass(frozen=True)
+
+
 class ConcurrentExecutionItem:
     index: int
     request_id: str
@@ -5590,6 +6068,7 @@ class ConcurrentExecutionItem:
     execution_may_have_committed: bool = False
     worker_completion_unknown: bool = False
     failure_phase: str | None = None
+
     def to_dict(self):
         return {
             "index": self.index,
@@ -5611,6 +6090,8 @@ class ConcurrentExecutionItem:
             "failure_phase": self.failure_phase,
         }
 @dataclass(frozen=True)
+
+
 class ConcurrentExecutionReport:
     run_id: str
     request_count: int
@@ -5628,6 +6109,7 @@ class ConcurrentExecutionReport:
     duration_seconds: float
     timed_out_count: int = 0
     uncertain_count: int = 0
+
     def to_dict(self):
         return {
             "run_id": self.run_id,
@@ -5658,6 +6140,8 @@ class ConcurrentExecutionReport:
             "timed_out_count": self.timed_out_count,
             "uncertain_count": self.uncertain_count,
         }
+
+
 class ConcurrentExecutionRunner:
     """
     Runs multiple agent tool requests concurrently.
@@ -5681,6 +6165,7 @@ class ConcurrentExecutionRunner:
         "inventory_id",
         "resource_id",
     )
+
     def __init__(
         self,
         executor,
@@ -5722,6 +6207,7 @@ class ConcurrentExecutionRunner:
         self._history = []
         self._lock = threading.RLock()
     @staticmethod
+
     def _resource_identity(request, resource_key_fields=None):
         arguments = request.arguments
         if not isinstance(arguments, Mapping):
@@ -5744,6 +6230,7 @@ class ConcurrentExecutionRunner:
             ))
         return tuple(sorted(set(identities)))
     @staticmethod
+
     def _overlaps(first, second):
         return (
             max(
@@ -5757,6 +6244,7 @@ class ConcurrentExecutionRunner:
             )
         )
     @staticmethod
+
     def _measure_max_concurrency(executions):
         events = []
         for item in executions:
@@ -5775,6 +6263,7 @@ class ConcurrentExecutionRunner:
             active += change
             maximum = max(maximum, active)
         return maximum
+
     def _analyze_duplicates(self, executions):
         groups = {}
         conflicts = []
@@ -5814,6 +6303,7 @@ class ConcurrentExecutionRunner:
                     ),
                 })
         return duplicate_groups, conflicts
+
     def _analyze_overlaps(self, executions, requests):
         overlapping_pairs = []
         potential_conflicts = []
@@ -5864,6 +6354,7 @@ class ConcurrentExecutionRunner:
                     })
         return overlapping_pairs, potential_conflicts
     @staticmethod
+
     def _serialize_report(report):
         serializer = getattr(report, "to_dict", None)
         if callable(serializer):
@@ -5872,10 +6363,12 @@ class ConcurrentExecutionRunner:
             return safe_copy(dict(report))
         return safe_copy(report)
     @staticmethod
+
     def _get_report_field(report, field, default=None):
         if isinstance(report, Mapping):
             return report.get(field, default)
         return getattr(report, field, default)
+
     def _build_execution_item(
         self,
         index,
@@ -5989,6 +6482,7 @@ class ConcurrentExecutionRunner:
             ),
             failure_phase=failure_phase,
         )
+
     def run(
         self,
         requests,
@@ -6056,6 +6550,7 @@ class ConcurrentExecutionRunner:
         overall_started_at = utc_timestamp()
         overall_clock = monotonic_timestamp()
         start_gate = threading.Event()
+
         def execute_one(index):
             request = requests[index]
             key = keys[index]
@@ -6148,6 +6643,7 @@ class ConcurrentExecutionRunner:
         with self._lock:
             self._history.append(report)
         return report
+
     def history(self, limit=None):
         with self._lock:
             items = list(self._history)
@@ -6165,6 +6661,7 @@ class ConcurrentExecutionRunner:
             item.to_dict()
             for item in items
         ]
+
     def snapshot(self):
         with self._lock:
             reports = list(self._history)
@@ -6196,6 +6693,8 @@ class ConcurrentExecutionRunner:
             ],
         }
 @dataclass(frozen=True)
+
+
 class ConcurrencyExpectation:
     min_success: int = 0
     max_failure: int | None = None
@@ -6204,6 +6703,7 @@ class ConcurrencyExpectation:
     expected_duplicate_groups: int | None = None
     expected_conflict_groups: int | None = None
     expected_potential_conflicts: int | None = None
+
     def __post_init__(self):
         if self.min_success < 0:
             raise ValidationError(
@@ -6225,6 +6725,8 @@ class ConcurrencyExpectation:
                 "min_overlapping_pairs cannot be negative"
             )
 @dataclass(frozen=True)
+
+
 class ConcurrencyScenario:
     scenario_id: str
     name: str
@@ -6234,6 +6736,7 @@ class ConcurrencyScenario:
     expectation: ConcurrencyExpectation = (
         ConcurrencyExpectation()
     )
+
     def __post_init__(self):
         require_non_empty_string(
             self.scenario_id,
@@ -6271,6 +6774,8 @@ class ConcurrencyScenario:
                     "Idempotency key count must match request count"
                 )
 @dataclass(frozen=True)
+
+
 class ConcurrencyScenarioResult:
     scenario_id: str
     scenario_name: str
@@ -6278,6 +6783,7 @@ class ConcurrencyScenarioResult:
     violations: tuple
     report: ConcurrentExecutionReport
     executed_at: str
+
     def to_dict(self):
         return {
             "scenario_id": self.scenario_id,
@@ -6287,7 +6793,10 @@ class ConcurrencyScenarioResult:
             "report": self.report.to_dict(),
             "executed_at": self.executed_at,
         }
+
+
 class ConcurrencyScenarioRunner:
+
     def __init__(
         self,
         concurrent_runner: ConcurrentExecutionRunner,
@@ -6303,6 +6812,7 @@ class ConcurrencyScenarioRunner:
         self._history = []
         self._lock = threading.RLock()
     @staticmethod
+
     def _validate_expectations(report, expected):
         violations = []
         if report.success_count < expected.min_success:
@@ -6355,6 +6865,7 @@ class ConcurrencyScenarioRunner:
                 "Potential resource conflict count mismatch"
             )
         return violations
+
     def run(
         self,
         scenario: ConcurrencyScenario,
@@ -6388,6 +6899,7 @@ class ConcurrencyScenarioRunner:
         with self._lock:
             self._history.append(result)
         return result
+
     def history(self):
         with self._lock:
             items = list(self._history)
@@ -6395,6 +6907,7 @@ class ConcurrencyScenarioRunner:
             item.to_dict()
             for item in items
         ]
+
     def snapshot(self):
         with self._lock:
             items = list(self._history)
@@ -6408,6 +6921,8 @@ class ConcurrencyScenarioRunner:
             ],
         }
 @dataclass(frozen=True)
+
+
 class ConcurrencyStressReport:
     stress_id: str
     rounds: int
@@ -6422,6 +6937,7 @@ class ConcurrencyStressReport:
     run_reports: tuple
     started_at: str
     finished_at: str
+
     def to_dict(self):
         return {
             "stress_id": self.stress_id,
@@ -6447,7 +6963,10 @@ class ConcurrencyStressReport:
             "started_at": self.started_at,
             "finished_at": self.finished_at,
         }
+
+
 class ConcurrentStressRunner:
+
     def __init__(
         self,
         concurrent_runner: ConcurrentExecutionRunner,
@@ -6462,6 +6981,7 @@ class ConcurrentStressRunner:
         self.concurrent_runner = concurrent_runner
         self._history = []
         self._lock = threading.RLock()
+
     def run(
         self,
         requests,
@@ -6554,6 +7074,7 @@ class ConcurrentStressRunner:
         with self._lock:
             self._history.append(result)
         return result
+
     def snapshot(self):
         with self._lock:
             items = list(self._history)
@@ -6570,17 +7091,21 @@ class ConcurrentStressRunner:
                 for item in items
             ],
         }
+
+
 class ResourceLockManager:
     """
     Thread-safe resource locks with bounded acquisition waits.
     Same-resource operations are serialized.
     Different resources can execute concurrently.
     """
+
     def __init__(self):
         self._guard = threading.Lock()
         self._entries = {}
         self._total_acquisitions = 0
     @staticmethod
+
     def _validate_timeout(timeout):
         if timeout is None:
             return
@@ -6593,6 +7118,7 @@ class ResourceLockManager:
             raise ValidationError(
                 "timeout must be a finite non-negative number or None"
             )
+
     def run_with_locks(
         self,
         resource_keys,
@@ -6676,6 +7202,7 @@ class ResourceLockManager:
                         and self._entries.get(key) is entry
                     ):
                         del self._entries[key]
+
     def snapshot(self):
         with self._guard:
             return {
@@ -6689,6 +7216,8 @@ class ResourceLockManager:
                     for key, entry in self._entries.items()
                 },
             }
+
+
 class ResourceLockingExecutor:
     """
     Wraps an executor with resource-level locking.
@@ -6707,6 +7236,7 @@ class ResourceLockingExecutor:
         "inventory_id",
         "resource_id",
     )
+
     def __init__(
         self,
         executor,
@@ -6741,6 +7271,7 @@ class ResourceLockingExecutor:
         )
         ResourceLockManager._validate_timeout(lock_timeout)
         self.lock_timeout = lock_timeout
+
     def get_resource_keys(self, request):
         arguments = getattr(request, "arguments", None)
         if not isinstance(arguments, dict):
@@ -6761,6 +7292,7 @@ class ResourceLockingExecutor:
             )
             keys.append((field, serialized_value))
         return tuple(sorted(set(keys)))
+
     def execute(self, request, *args, **kwargs):
         resource_keys = self.get_resource_keys(request)
         # No identifiable resource: execute without resource locking.
@@ -6780,8 +7312,11 @@ class ResourceLockingExecutor:
             ),
             timeout=self.lock_timeout,
         )
+
     def snapshot(self):
         return self.lock_manager.snapshot()
+
+
 class ToolConcurrencyLimiter:
     """
     Enforces independent concurrency limits for individual tools.
@@ -6793,6 +7328,7 @@ class ToolConcurrencyLimiter:
         - Accurate active and waiting request tracking.
         - Automatic cleanup of unused tool entries.
     """
+
     def __init__(
         self,
         executor,
@@ -6810,6 +7346,7 @@ class ToolConcurrencyLimiter:
             raise ValidationError(
                 "max_concurrent_by_tool must be a dictionary"
             )
+
         def validate_limit(value, field_name):
             if (
                 isinstance(value, bool)
@@ -6843,11 +7380,13 @@ class ToolConcurrencyLimiter:
         self._entries = {}
         self._total_acquisitions = 0
         self._total_timeouts = 0
+
     def _get_limit(self, tool_name):
         return self.max_concurrent_by_tool.get(
             tool_name,
             self.default_max_concurrent,
         )
+
     def execute(self, request, *args, **kwargs):
         tool_name = getattr(request, "tool_name", None)
         if not isinstance(tool_name, str) or not tool_name:
@@ -6922,6 +7461,7 @@ class ToolConcurrencyLimiter:
                     and self._entries.get(tool_name) is entry
                 ):
                     del self._entries[tool_name]
+
     def snapshot(self):
         with self._guard:
             return {
@@ -6945,6 +7485,8 @@ class ToolConcurrencyLimiter:
 # PHASE 2: FRAMEWORK ADAPTER FOUNDATION
 # ============================================================================
 @dataclass(frozen=True)
+
+
 class AgentToolCallEvent:
     tool_name: str
     arguments: Mapping[str, Any] = field(default_factory=dict)
@@ -6954,6 +7496,7 @@ class AgentToolCallEvent:
     started_at: str = field(default_factory=utc_timestamp)
     finished_at: str | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
+
     def __post_init__(self):
         validate_identifier(self.tool_name, "tool_name")
         if self.call_id is None:
@@ -6974,6 +7517,7 @@ class AgentToolCallEvent:
         )
         if self.output is not None:
             object.__setattr__(self, "output", normalize_json(self.output))
+
     def to_dict(self):
         return {
             "tool_name": self.tool_name,
@@ -6985,8 +7529,11 @@ class AgentToolCallEvent:
             "finished_at": self.finished_at,
             "metadata": safe_copy(dict(self.metadata)),
         }
+
+
 class AgentEventCollector:
     """Thread-safe collector for normalized agent tool-call events."""
+
     def __init__(self, maximum_events=10000):
         if (
             isinstance(maximum_events, bool)
@@ -7000,6 +7547,7 @@ class AgentEventCollector:
         self._events = []
         self._reserved_events = 0
         self._lock = threading.RLock()
+
     def record_tool_call(
         self,
         tool_name,
@@ -7039,6 +7587,7 @@ class AgentEventCollector:
                 )
             self._events.append(event)
         return event
+
     def reserve_slot(self):
         with self._lock:
             if (
@@ -7049,6 +7598,7 @@ class AgentEventCollector:
                     "Maximum adapter event capacity exceeded"
                 )
             self._reserved_events += 1
+
     def release_slot(self):
         with self._lock:
             if self._reserved_events <= 0:
@@ -7056,19 +7606,26 @@ class AgentEventCollector:
                     "No reserved event slot is available to release"
                 )
             self._reserved_events -= 1
+
     def snapshot(self):
         with self._lock:
             return tuple(self._events)
+
     def to_list(self):
         return [event.to_dict() for event in self.snapshot()]
+
     def clear(self):
         with self._lock:
             self._events.clear()
+
     def __len__(self):
         with self._lock:
             return len(self._events)
+
+
 class AgentToolCallRecorder:
     """Executes tools and records their observed calls."""
+
     def __init__(self, collector=None):
         if collector is None:
             collector = AgentEventCollector()
@@ -7077,6 +7634,7 @@ class AgentToolCallRecorder:
                 "collector must be an AgentEventCollector"
             )
         self.collector = collector
+
     def invoke(
         self,
         tool_name,
@@ -7134,23 +7692,30 @@ class AgentToolCallRecorder:
             self.collector.release_slot()
             raise
         return output
+
+
 class AgentAdapter:
     """
     Framework-neutral adapter contract.
     Implementations translate a framework's native execution into
     a normal Python result and report observed tool calls to `events`.
     """
+
     def __init__(self, framework, version=None):
         self.framework = validate_identifier(framework, "framework")
         if version is not None and not isinstance(version, str):
             raise ConfigurationError("Adapter version must be a string")
         self.version = version
+
     def run(self, agent, input, *, context=None, events):
         raise NotImplementedError(
             "Agent adapters must implement run()"
         )
+
+
 class OpenAIAgentsAdapter(AgentAdapter):
     """Adapter for the OpenAI Agents SDK using lifecycle hooks."""
+
     def __init__(self, version=None, *, max_turns=None, run_config=None):
         try:
             from agents import Runner, RunHooks
@@ -7178,12 +7743,15 @@ class OpenAIAgentsAdapter(AgentAdapter):
         self._run_hooks_base = RunHooks
         self.max_turns = max_turns
         self.run_config = run_config
+
     def run(self, agent, input, *, context=None, events):
         adapter = self
         class IntegrityRunHooks(adapter._run_hooks_base):
+
             def __init__(self):
                 self._pending = {}
                 self._lock = threading.RLock()
+
             async def on_tool_start(self, context, agent, tool):
                 tool_name = (
                     getattr(context, "tool_name", None)
@@ -7232,6 +7800,7 @@ class OpenAIAgentsAdapter(AgentAdapter):
                         "call_id": call_id,
                         "started_at": utc_timestamp(),
                     }
+
             async def on_tool_end(self, context, agent, tool, result):
                 raw_call_id = getattr(
                     context,
@@ -7290,6 +7859,7 @@ class OpenAIAgentsAdapter(AgentAdapter):
                 except Exception:
                     events.release_slot()
                     raise
+
             def close_pending(self):
                 with self._lock:
                     pending_calls = list(self._pending.values())
@@ -7332,8 +7902,11 @@ class OpenAIAgentsAdapter(AgentAdapter):
         finally:
             hooks.close_pending()
         return getattr(result, "final_output", result)
+
+
 class LangGraphAdapter(AgentAdapter):
     """Adapter for compiled LangGraph workflows."""
+
     def __init__(self, version=None, *, invoke_config=None):
         try:
             import langgraph
@@ -7355,9 +7928,11 @@ class LangGraphAdapter(AgentAdapter):
         )
         self._callback_base = BaseCallbackHandler
         self.invoke_config = dict(invoke_config or {})
+
     def run(self, agent, input, *, context=None, events):
         adapter = self
         class IntegrityCallbackHandler(adapter._callback_base):
+
             def __init__(self):
                 self._pending = {}
                 self._lock = threading.RLock()
@@ -7365,6 +7940,7 @@ class LangGraphAdapter(AgentAdapter):
                 self.raise_error = True
                 self.run_inline = True
             @staticmethod
+
             def _arguments(inputs, input_str):
                 if isinstance(inputs, Mapping):
                     return normalize_json(dict(inputs))
@@ -7377,6 +7953,7 @@ class LangGraphAdapter(AgentAdapter):
                         return normalize_json(dict(parsed))
                     return normalize_json({"input": parsed})
                 return {}
+
             def on_tool_start(
                 self,
                 serialized,
@@ -7438,6 +8015,7 @@ class LangGraphAdapter(AgentAdapter):
                 except Exception:
                     events.release_slot()
                     raise
+
             def _finish(self, run_id, *, output=None, error=None):
                 run_key = str(run_id)
                 with self._lock:
@@ -7479,6 +8057,7 @@ class LangGraphAdapter(AgentAdapter):
                 except Exception:
                     events.release_slot()
                     raise
+
             def on_tool_end(
                 self,
                 output,
@@ -7488,6 +8067,7 @@ class LangGraphAdapter(AgentAdapter):
                 **kwargs,
             ):
                 self._finish(run_id, output=output)
+
             def on_tool_error(
                 self,
                 error,
@@ -7497,6 +8077,7 @@ class LangGraphAdapter(AgentAdapter):
                 **kwargs,
             ):
                 self._finish(run_id, error=error)
+
             def close_pending(self):
                 with self._lock:
                     pending_items = list(self._pending.items())
@@ -7551,8 +8132,11 @@ class LangGraphAdapter(AgentAdapter):
             return agent.invoke(input, config=config)
         finally:
             handler.close_pending()
+
+
 class CrewAIAdapter(AgentAdapter):
     """Observe CrewAI tool calls through its native event bus."""
+
     def __init__(self, version=None):
         try:
             import crewai
@@ -7580,6 +8164,7 @@ class CrewAIAdapter(AgentAdapter):
         self._bus.on(ToolUsageFinishedEvent)(self._on_finish)
         self._bus.on(ToolUsageErrorEvent)(self._on_error)
     @staticmethod
+
     def _args(value):
         if isinstance(value, Mapping):
             return normalize_json(dict(value))
@@ -7591,11 +8176,14 @@ class CrewAIAdapter(AgentAdapter):
             return normalize_json(dict(value)) if isinstance(value, Mapping) else normalize_json({'input': value})
         return {}
     @staticmethod
+
     def _key(name, args):
         return name, canonical_json(args)
     @staticmethod
+
     def _time(value):
         return value.isoformat() if hasattr(value, 'isoformat') else (str(value) if value is not None else utc_timestamp())
+
     def _matches(self, event):
         with self._lock:
             if self._collector is None:
@@ -7608,6 +8196,7 @@ class CrewAIAdapter(AgentAdapter):
             getattr(event, 'task_id', None),
         )
         return any(v is not None and str(v) in active for v in values)
+
     def _on_start(self, source, event):
         if not self._matches(event):
             return
@@ -7640,6 +8229,7 @@ class CrewAIAdapter(AgentAdapter):
         }
         with self._lock:
             self._pending[key].append(pending)
+
     def _pop(self, event):
         if not self._matches(event):
             return None
@@ -7658,6 +8248,7 @@ class CrewAIAdapter(AgentAdapter):
             if not queue:
                 self._pending.pop(key, None)
             return item
+
     def _record(self, pending, event, error=None):
         if pending is None:
             return
@@ -7686,12 +8277,15 @@ class CrewAIAdapter(AgentAdapter):
         except Exception:
             collector.release_slot()
             raise
+
     def _on_finish(self, source, event):
         pending = self._pop(event)
         self._record(pending, event, getattr(event, 'failure', None))
+
     def _on_error(self, source, event):
         pending = self._pop(event)
         self._record(pending, event, getattr(event, 'error', 'CrewAI tool failed'))
+
     def _close_pending(self):
         with self._lock:
             collector = self._collector
@@ -7712,6 +8306,7 @@ class CrewAIAdapter(AgentAdapter):
             except Exception:
                 collector.release_slot()
                 raise
+
     def run(self, agent, input, *, context=None, events):
         kickoff = getattr(agent, 'kickoff', None)
         if not callable(kickoff):
@@ -7759,8 +8354,11 @@ class CrewAIAdapter(AgentAdapter):
                 return dump()
         convert = getattr(result, 'to_dict', None)
         return convert() if callable(convert) else result
+
+
 class MCPClientAdapter:
     """Record MCP Client/ClientSession call_tool requests and responses."""
+
     def __init__(self, client, *, events=None):
         if not callable(getattr(client, 'call_tool', None)):
             raise ConfigurationError('MCPClientAdapter requires a client with call_tool().')
@@ -7771,6 +8369,7 @@ class MCPClientAdapter:
         self.events = events
         self.framework = 'mcp'
     @staticmethod
+
     def _snapshot(result):
         if isinstance(result, Mapping):
             return normalize_json(dict(result))
@@ -7786,6 +8385,7 @@ class MCPClientAdapter:
             return normalize_json(vars(result))
         except Exception:
             return {'type': type(result).__name__, 'value': str(result)}
+
     async def call_tool(self, name, arguments=None, **kwargs):
         validate_identifier(name, 'tool_name')
         if arguments is None:
@@ -7825,14 +8425,19 @@ class MCPClientAdapter:
             self.events.release_slot()
             raise
         return result
+
     def __getattr__(self, name):
         if name == 'client':
             raise AttributeError(name)
         return getattr(self.client, name)
+
+
 class CallableAgentAdapter(AgentAdapter):
     """Adapter for a normal Python callable: agent(input) -> output."""
+
     def __init__(self, framework="custom", version=None):
         super().__init__(framework=framework, version=version)
+
     def run(self, agent, input, *, context=None, events):
         if not callable(agent):
             raise ConfigurationError(
@@ -7840,6 +8445,8 @@ class CallableAgentAdapter(AgentAdapter):
             )
         return agent(input)
 @dataclass(frozen=True)
+
+
 class AgentRunResult:
     framework: str
     success: bool
@@ -7850,6 +8457,7 @@ class AgentRunResult:
     metadata: Mapping[str, Any] = field(default_factory=dict)
     started_at: str | None = None
     finished_at: str | None = None
+
     def to_dict(self):
         return {
             "framework": self.framework,
@@ -7862,11 +8470,15 @@ class AgentRunResult:
             "started_at": self.started_at,
             "finished_at": self.finished_at,
         }
+
+
 class AgentAdapterRegistry:
     """Thread-safe registry of framework adapters."""
+
     def __init__(self):
         self._adapters = {}
         self._lock = threading.RLock()
+
     def register(self, adapter, *, overwrite=False):
         if not isinstance(adapter, AgentAdapter):
             raise ConfigurationError(
@@ -7881,6 +8493,7 @@ class AgentAdapterRegistry:
                 )
             self._adapters[adapter.framework] = adapter
         return adapter
+
     def get(self, framework):
         validate_identifier(framework, "framework")
         with self._lock:
@@ -7890,18 +8503,24 @@ class AgentAdapterRegistry:
                 f"No adapter registered for framework: {framework}"
             )
         return adapter
+
     def unregister(self, framework):
         validate_identifier(framework, "framework")
         with self._lock:
             return self._adapters.pop(framework, None)
+
     def names(self):
         with self._lock:
             return tuple(sorted(self._adapters))
+
     def count(self):
         with self._lock:
             return len(self._adapters)
+
+
 class AgentAdapterRunner:
     """Executes an adapter and returns one normalized result format."""
+
     def execute(
         self,
         adapter,
@@ -7951,31 +8570,53 @@ class AgentAdapterRunner:
 # ========================================================================
 # ACTION INTEGRITY
 # ========================================================================
+
+
 class ActionIntegrityError(Exception):
     """Base exception for action-integrity enforcement."""
+
+
 class PolicyConfigurationError(ActionIntegrityError):
     pass
+
+
 class ActionPolicyEvaluationError(ActionIntegrityError):
     pass
+
+
 class PolicyDenied(ActionIntegrityError):
+
     def __init__(self, message: str, decision: "ActionPolicyDecision | None" = None):
         super().__init__(message)
         self.decision = decision
+
+
 class ApprovalRequired(ActionIntegrityError):
+
     def __init__(self, decision: "ActionPolicyDecision"):
         super().__init__("Action requires an approval token")
         self.decision = decision
+
+
 class ApprovalError(ActionIntegrityError):
     pass
+
+
 def _json_value(value: Any) -> Any:
     try:
         return json.loads(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False))
     except (TypeError, ValueError, OverflowError) as exc:
         raise ActionPolicyEvaluationError(f"Value is not JSON-compatible: {exc}") from exc
+
+
 def _canonical(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
 def _digest(value: Any) -> str:
     return hashlib.sha256(_canonical(value).encode("utf-8")).hexdigest()
+
+
 def _path_value(data: Any, path: str) -> Any:
     current = data
     for part in path.split(".") if path else []:
@@ -7986,14 +8627,19 @@ def _path_value(data: Any, path: str) -> Any:
         else:
             return _MISSING
     return current
+
+
 class _Missing:
     pass
 _MISSING = _Missing()
 @dataclass(frozen=True)
+
+
 class Principal:
     principal_id: str
     roles: tuple[str, ...] = ()
     attributes: Mapping[str, Any] = field(default_factory=dict)
+
     def __post_init__(self) -> None:
         if not isinstance(self.principal_id, str) or not self.principal_id.strip():
             raise PolicyConfigurationError("principal_id must be non-empty")
@@ -8001,6 +8647,8 @@ class Principal:
             raise PolicyConfigurationError("roles must be a tuple of non-empty strings")
         object.__setattr__(self, "attributes", _json_value(dict(self.attributes)))
 @dataclass(frozen=True)
+
+
 class ActionRequest:
     tool_name: str
     arguments: Mapping[str, Any]
@@ -8008,6 +8656,7 @@ class ActionRequest:
     resource: str | None = None
     action_id: str = field(default_factory=lambda: str(uuid.uuid4()))
     metadata: Mapping[str, Any] = field(default_factory=dict)
+
     def __post_init__(self) -> None:
         if not isinstance(self.tool_name, str) or not self.tool_name.strip():
             raise PolicyConfigurationError("tool_name must be non-empty")
@@ -8017,14 +8666,18 @@ class ActionRequest:
         object.__setattr__(self, "metadata", _json_value(dict(self.metadata)))
         if self.resource is not None and (not isinstance(self.resource, str) or not self.resource.strip()):
             raise PolicyConfigurationError("resource must be a non-empty string or None")
+
     def fingerprint_payload(self) -> dict[str, Any]:
         return {"tool_name": self.tool_name, "arguments": self.arguments,
                 "principal_id": self.principal.principal_id, "roles": list(self.principal.roles),
                 "resource": self.resource, "metadata": self.metadata}
     @property
+
     def fingerprint(self) -> str:
         return _digest(self.fingerprint_payload())
 @dataclass(frozen=True)
+
+
 class ActionPolicyRule:
     rule_id: str
     effect: str
@@ -8037,6 +8690,7 @@ class ActionPolicyRule:
     priority: int = 100
     risk: int = 0
     enabled: bool = True
+
     def __post_init__(self) -> None:
         if not self.rule_id or not isinstance(self.rule_id, str):
             raise PolicyConfigurationError("rule_id must be non-empty")
@@ -8054,6 +8708,8 @@ class ActionPolicyRule:
             raise PolicyConfigurationError("conditions must be a tuple")
         object.__setattr__(self, "conditions", tuple(_json_value(dict(c)) for c in self.conditions))
 @dataclass(frozen=True)
+
+
 class ActionPolicyDecision:
     allowed: bool
     effect: str
@@ -8062,12 +8718,15 @@ class ActionPolicyDecision:
     risk_score: int
     request_fingerprint: str
     approval_required: bool = False
+
     def to_dict(self) -> dict[str, Any]:
         return {"allowed": self.allowed, "effect": self.effect, "reason": self.reason,
                 "matched_rule_ids": list(self.matched_rule_ids), "risk_score": self.risk_score,
                 "request_fingerprint": self.request_fingerprint,
                 "approval_required": self.approval_required}
 @dataclass(frozen=True)
+
+
 class PolicyAuditEvent:
     sequence: int
     event_id: str
@@ -8080,15 +8739,19 @@ class PolicyAuditEvent:
     decision: Mapping[str, Any]
     previous_hash: str
     event_hash: str
+
     def to_dict(self) -> dict[str, Any]:
         return {"sequence": self.sequence, "event_id": self.event_id, "timestamp": self.timestamp,
                 "action_id": self.action_id, "principal_id": self.principal_id,
                 "tool_name": self.tool_name, "resource": self.resource,
                 "event_type": self.event_type, "decision": _json_value(self.decision),
                 "previous_hash": self.previous_hash, "event_hash": self.event_hash}
+
+
 class ActionPolicyEngine:
     """Thread-safe, deny-precedence policy evaluator with fail-closed defaults."""
     OPERATORS = {"eq", "ne", "in", "not_in", "gt", "gte", "lt", "lte", "contains", "exists"}
+
     def __init__(self, rules: Iterable[ActionPolicyRule] = (), *, default_effect: str = "deny",
                  approval_threshold: int = 70):
         if default_effect not in {"allow", "deny"}:
@@ -8101,6 +8764,7 @@ class ActionPolicyEngine:
         self._rules: dict[str, ActionPolicyRule] = {}
         for rule in rules:
             self.add_rule(rule)
+
     def add_rule(self, rule: ActionPolicyRule) -> None:
         if not isinstance(rule, ActionPolicyRule):
             raise PolicyConfigurationError("rule must be a ActionPolicyRule")
@@ -8108,15 +8772,18 @@ class ActionPolicyEngine:
             if rule.rule_id in self._rules:
                 raise PolicyConfigurationError(f"Duplicate policy rule: {rule.rule_id}")
             self._rules[rule.rule_id] = rule
+
     def remove_rule(self, rule_id: str) -> None:
         with self._lock:
             if rule_id not in self._rules:
                 raise PolicyConfigurationError(f"Unknown policy rule: {rule_id}")
             del self._rules[rule_id]
+
     def rules(self) -> tuple[ActionPolicyRule, ...]:
         with self._lock:
             return tuple(sorted(self._rules.values(), key=lambda r: (-r.priority, r.rule_id)))
     @classmethod
+
     def _condition_matches(cls, condition: Mapping[str, Any], request: ActionRequest) -> bool:
         path = condition.get("path")
         op = condition.get("operator")
@@ -8145,6 +8812,7 @@ class ActionPolicyEngine:
         except (TypeError, ValueError) as exc:
             raise ActionPolicyEvaluationError(f"Condition evaluation failed for {path}: {exc}") from exc
         raise ActionPolicyEvaluationError(f"Unsupported operator: {op}")
+
     def _matches(self, rule: ActionPolicyRule, request: ActionRequest) -> bool:
         if not rule.enabled:
             return False
@@ -8158,6 +8826,7 @@ class ActionPolicyEngine:
         if rule.required_roles and not set(rule.required_roles).issubset(request.principal.roles):
             return False
         return all(self._condition_matches(c, request) for c in rule.conditions)
+
     def evaluate(self, request: ActionRequest) -> ActionPolicyDecision:
         if not isinstance(request, ActionRequest):
             raise ActionPolicyEvaluationError("request must be an ActionRequest")
@@ -8188,11 +8857,15 @@ class ActionPolicyEngine:
             raise
         except Exception as exc:
             raise ActionPolicyEvaluationError(f"Policy evaluation failed: {exc}") from exc
+
+
 class ApprovalManager:
     """Single-use approvals bound to one immutable action fingerprint."""
+
     def __init__(self):
         self._lock = threading.RLock()
         self._tokens: dict[str, dict[str, Any]] = {}
+
     def issue(self, request: ActionRequest, *, approved_by: str, ttl_seconds: float = 300.0) -> str:
         if not isinstance(request, ActionRequest):
             raise ApprovalError("request must be an ActionRequest")
@@ -8205,6 +8878,7 @@ class ApprovalManager:
             self._tokens[token] = {"fingerprint": request.fingerprint, "approved_by": approved_by,
                                    "expires_at": time.time() + ttl_seconds, "used": False}
         return token
+
     def consume(self, token: str, request: ActionRequest) -> str:
         with self._lock:
             item = self._tokens.get(token)
@@ -8219,12 +8893,16 @@ class ApprovalManager:
                 raise ApprovalError("Approval token does not match this action")
             item["used"] = True
             return item["approved_by"]
+
+
 class PolicyAuditLog:
     """Append-only, hash-chained in-memory policy audit log."""
     GENESIS = "0" * 64
+
     def __init__(self):
         self._lock = threading.RLock()
         self._events: list[PolicyAuditEvent] = []
+
     def append(self, request: ActionRequest, event_type: str, decision: Mapping[str, Any]) -> PolicyAuditEvent:
         with self._lock:
             previous = self._events[-1].event_hash if self._events else self.GENESIS
@@ -8237,9 +8915,11 @@ class PolicyAuditLog:
             event = PolicyAuditEvent(**payload, event_hash=event_hash)
             self._events.append(event)
             return event
+
     def events(self) -> tuple[PolicyAuditEvent, ...]:
         with self._lock:
             return tuple(self._events)
+
     def verify(self) -> bool:
         with self._lock:
             previous = self.GENESIS
@@ -8253,10 +8933,14 @@ class PolicyAuditLog:
                     return False
                 previous = event.event_hash
             return True
+
     def export(self) -> dict[str, Any]:
         return {"events": [e.to_dict() for e in self.events()], "valid": self.verify()}
+
+
 class ActionIntegrityGuard:
     """Enforce policy before calling a side-effecting handler; fail closed."""
+
     def __init__(self, engine: ActionPolicyEngine, *, approvals: ApprovalManager | None = None,
                  audit_log: PolicyAuditLog | None = None, fail_closed: bool = True):
         if not isinstance(engine, ActionPolicyEngine):
@@ -8265,6 +8949,7 @@ class ActionIntegrityGuard:
         self.approvals = approvals or ApprovalManager()
         self.audit_log = audit_log or PolicyAuditLog()
         self.fail_closed = bool(fail_closed)
+
     def execute(self, request: ActionRequest, handler: Callable[..., Any], *,
                 approval_token: str | None = None, handler_kwargs: Mapping[str, Any] | None = None) -> Any:
         if not callable(handler):
@@ -8304,38 +8989,61 @@ class ActionIntegrityGuard:
 # ========================================================================
 # STATEFUL BUSINESS SANDBOX
 # ========================================================================
+
+
 class SandboxError(Exception):
     """Base error raised by the stateful sandbox."""
+
+
 class SandboxValidationError(SandboxError):
     pass
+
+
 class ResourceNotFoundError(SandboxError):
     pass
+
+
 class RecordNotFoundError(SandboxError):
     pass
+
+
 class DuplicateRecordError(SandboxError):
     pass
+
+
 class ConcurrencyConflictError(SandboxError):
     pass
+
+
 class IdempotencyConflictError(SandboxError):
     pass
+
+
 def _json_copy(value: Any) -> Any:
     try:
         encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
         return json.loads(encoded)
     except (TypeError, ValueError, OverflowError) as exc:
         raise SandboxValidationError(f"Value is not JSON-compatible: {exc}") from exc
+
+
 def _fingerprint(value: Any) -> str:
     raw = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 @dataclass(frozen=True)
+
+
 class ResourceDefinition:
     name: str
     primary_key: str = "id"
     required_fields: tuple[str, ...] = ()
     unique_fields: tuple[str, ...] = ()
     field_types: Mapping[str, type | tuple[type, ...]] = field(default_factory=dict)
+
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
             raise SandboxValidationError("Resource name must be a non-empty string")
@@ -8349,15 +9057,20 @@ class ResourceDefinition:
             raise SandboxValidationError("field_types must be a mapping")
         object.__setattr__(self, "field_types", dict(self.field_types))
 @dataclass(frozen=True)
+
+
 class StateSnapshot:
     state: Mapping[str, Mapping[str, Mapping[str, Any]]]
     version: int
     created_at: str
     fingerprint: str
+
     def to_dict(self) -> dict[str, Any]:
         return {"state": _json_copy(self.state), "version": self.version,
                 "created_at": self.created_at, "fingerprint": self.fingerprint}
 @dataclass(frozen=True)
+
+
 class SandboxEvent:
     event_id: str
     action_id: str
@@ -8373,6 +9086,7 @@ class SandboxEvent:
     timestamp: str
     error: str | None = None
     idempotent_replay: bool = False
+
     def to_dict(self) -> dict[str, Any]:
         return _json_copy({
             "event_id": self.event_id, "action_id": self.action_id,
@@ -8384,6 +9098,8 @@ class SandboxEvent:
             "error": self.error, "idempotent_replay": self.idempotent_replay,
         })
 @dataclass(frozen=True)
+
+
 class SandboxAssertionResult:
     assertion_id: str
     passed: bool
@@ -8392,6 +9108,7 @@ class SandboxAssertionResult:
     expected: Any = None
     actual: Any = None
     message: str = ""
+
     def to_dict(self) -> dict[str, Any]:
         return _json_copy({
             "assertion_id": self.assertion_id, "passed": self.passed,
@@ -8400,27 +9117,36 @@ class SandboxAssertionResult:
             "message": self.message,
         })
 @dataclass(frozen=True)
+
+
 class SandboxAssertionReport:
     results: tuple[SandboxAssertionResult, ...]
     @property
+
     def passed(self) -> bool:
         return all(result.passed for result in self.results)
     @property
+
     def total(self) -> int:
         return len(self.results)
     @property
+
     def failures(self) -> tuple[SandboxAssertionResult, ...]:
         return tuple(result for result in self.results if not result.passed)
+
     def to_dict(self) -> dict[str, Any]:
         return {"passed": self.passed, "total": self.total,
                 "failed": len(self.failures),
                 "results": [item.to_dict() for item in self.results]}
+
+
 class StatefulSandbox:
     """Thread-safe, domain-agnostic in-memory business-state simulator.
     Mutations are atomic per action. Snapshots are detached JSON copies. The
     append-only event history is retained across restore/reset operations.
     """
     OPERATIONS = {"create", "update", "upsert", "delete"}
+
     def __init__(self, resources: Iterable[ResourceDefinition] = ()) -> None:
         self._lock = threading.RLock()
         self._definitions: dict[str, ResourceDefinition] = {}
@@ -8432,9 +9158,11 @@ class StatefulSandbox:
             self.register_resource(definition)
         self._baseline = self.snapshot()
     @property
+
     def version(self) -> int:
         with self._lock:
             return self._version
+
     def register_resource(self, definition: ResourceDefinition) -> None:
         if not isinstance(definition, ResourceDefinition):
             raise SandboxValidationError("definition must be a ResourceDefinition")
@@ -8444,14 +9172,17 @@ class StatefulSandbox:
             self._definitions[definition.name] = definition
             self._state[definition.name] = {}
             self._baseline = self.snapshot()
+
     def resource_names(self) -> tuple[str, ...]:
         with self._lock:
             return tuple(sorted(self._definitions))
+
     def _definition(self, resource: str) -> ResourceDefinition:
         try:
             return self._definitions[resource]
         except KeyError as exc:
             raise ResourceNotFoundError(f"Unknown resource: {resource}") from exc
+
     def _validate_record(self, definition: ResourceDefinition, record: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(record, Mapping):
             raise SandboxValidationError("Record data must be a mapping")
@@ -8465,6 +9196,7 @@ class StatefulSandbox:
             if key in value and not isinstance(value[key], expected_type):
                 raise SandboxValidationError(f"Field '{key}' has invalid type")
         return value
+
     def _check_unique(self, resource: str, record_id: str, candidate: Mapping[str, Any]) -> None:
         definition = self._definition(resource)
         for field_name in definition.unique_fields:
@@ -8476,6 +9208,7 @@ class StatefulSandbox:
                     raise DuplicateRecordError(
                         f"Duplicate value for {resource}.{field_name}: {value!r}"
                     )
+
     def seed(self, resource: str, records: Iterable[Mapping[str, Any]], *, replace: bool = False) -> None:
         with self._lock:
             definition = self._definition(resource)
@@ -8503,6 +9236,7 @@ class StatefulSandbox:
                 raise
             self._version += 1
             self._baseline = self.snapshot()
+
     def get(self, resource: str, record_id: str | int) -> dict[str, Any]:
         with self._lock:
             self._definition(resource)
@@ -8510,15 +9244,18 @@ class StatefulSandbox:
                 return _json_copy(self._state[resource][str(record_id)])
             except KeyError as exc:
                 raise RecordNotFoundError(f"Record not found: {resource}/{record_id}") from exc
+
     def list_records(self, resource: str) -> list[dict[str, Any]]:
         with self._lock:
             self._definition(resource)
             return [_json_copy(item) for _, item in sorted(self._state[resource].items())]
+
     def snapshot(self) -> StateSnapshot:
         with self._lock:
             state = _json_copy(self._state)
             return StateSnapshot(state=state, version=self._version,
                                  created_at=_utc_now(), fingerprint=_fingerprint(state))
+
     def _append_system_event(self, action: str, before_version: int, before_state: Any, after_state: Any) -> None:
         self._events.append(SandboxEvent(
             event_id=str(uuid.uuid4()), action_id=action, operation=action,
@@ -8528,6 +9265,7 @@ class StatefulSandbox:
             fingerprint=_fingerprint({"action": action, "version": self._version,
                                       "state": after_state}), timestamp=_utc_now(),
         ))
+
     def restore(self, snapshot: StateSnapshot) -> None:
         if not isinstance(snapshot, StateSnapshot):
             raise SandboxValidationError("snapshot must be a StateSnapshot")
@@ -8560,9 +9298,11 @@ class StatefulSandbox:
             self._version += 1
             after = _json_copy(self._state)
             self._append_system_event("restore", before_version, before, after)
+
     def reset(self) -> None:
         self.restore(self._baseline)
     @contextmanager
+
     def transaction(self):
         """Rollback all state mutations in the block if an exception escapes."""
         with self._lock:
@@ -8574,6 +9314,7 @@ class StatefulSandbox:
                 self.restore(snapshot)
                 self._idempotency = idempotency_before
                 raise
+
     def apply(self, action: Mapping[str, Any]) -> SandboxEvent:
         if not isinstance(action, Mapping):
             raise SandboxValidationError("Action must be a mapping")
@@ -8692,6 +9433,7 @@ class StatefulSandbox:
             if failure is not None:
                 raise failure
             return event
+
     def execute(self, actions: Iterable[Mapping[str, Any]], *, reset: bool = False) -> tuple[SandboxEvent, ...]:
         if reset:
             self.reset()
@@ -8700,14 +9442,17 @@ class StatefulSandbox:
             for action in actions:
                 results.append(self.apply(action))
         return tuple(results)
+
     def replay(self, actions: Iterable[Mapping[str, Any]]) -> tuple[SandboxEvent, ...]:
         return self.execute(actions, reset=True)
+
     def events(self, *, since_version: int | None = None) -> tuple[SandboxEvent, ...]:
         with self._lock:
             values = self._events
             if since_version is not None:
                 values = [event for event in values if event.version_after > since_version]
             return tuple(values)
+
     def verify(self, assertions: Iterable[Mapping[str, Any]]) -> SandboxAssertionReport:
         with self._lock:
             state = _json_copy(self._state)
@@ -8756,6 +9501,7 @@ class StatefulSandbox:
             results.append(SandboxAssertionResult(assertion_id, passed, path, operator,
                                            expected, actual if exists else None, message))
         return SandboxAssertionReport(tuple(results))
+
     def export_evidence(self) -> dict[str, Any]:
         with self._lock:
             return {
