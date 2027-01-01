@@ -1,5 +1,6 @@
 import threading
 
+import json
 import time
 
 import pytest
@@ -7059,3 +7060,438 @@ def test_phase6_findings_are_bound_to_matching_tool():
         {"value": "dangerous"},
         surfaces=("arguments",),
     ).blocked
+
+
+# ============================================================================
+# PHASE 7: STATE VERIFICATION & EVIDENCE INFRASTRUCTURE
+# ============================================================================
+
+from agent_integrity import (
+    EvidenceBundleBuilder,
+    EvidenceIntegrityError,
+    EvidenceLedger,
+    ExecutionLimitExceeded,
+    IndependentStateVerifier,
+    StateEvidenceSnapshot,
+)
+
+
+def test_phase7_snapshot_is_detached_and_fingerprinted():
+    state = {"account": {"balance": 100}, "active": True}
+    snapshot = StateEvidenceSnapshot.capture(state, stage="before")
+    state["account"]["balance"] = 0
+    assert snapshot.state["account"]["balance"] == 100
+    assert snapshot.fingerprint == json_fingerprint(snapshot.state)
+    assert snapshot.to_dict()["stage"] == "before"
+
+
+def test_phase7_snapshot_rejects_tampered_fingerprint():
+    with pytest.raises(EvidenceIntegrityError):
+        StateEvidenceSnapshot(
+            state={"balance": 10},
+            fingerprint="0" * 64,
+            captured_at="2027-01-01T00:00:00+00:00",
+        )
+
+
+def test_phase7_ledger_builds_and_verifies_hash_chain():
+    ledger = EvidenceLedger()
+    first = ledger.append("created", {"id": "r1"})
+    second = ledger.append("updated", {"value": 2})
+    assert first.sequence == 1
+    assert second.sequence == 2
+    assert second.previous_hash == first.record_hash
+    assert ledger.verify()
+    assert ledger.root_hash == second.record_hash
+
+
+def test_phase7_ledger_detects_payload_tampering():
+    ledger = EvidenceLedger()
+    ledger.append("action", {"amount": 10})
+    exported = ledger.export()
+    exported[0]["payload"]["amount"] = 999
+    assert not ledger.verify(exported)
+    assert ledger.verify()
+
+
+def test_phase7_ledger_detects_record_removal_and_reordering():
+    ledger = EvidenceLedger()
+    ledger.append("one", {"n": 1})
+    ledger.append("two", {"n": 2})
+    exported = ledger.export()
+    assert not ledger.verify(exported[1:])
+    assert not ledger.verify(list(reversed(exported)))
+
+
+def test_phase7_ledger_enforces_capacity_without_mutating_history():
+    ledger = EvidenceLedger(max_records=1)
+    ledger.append("one", {})
+    with pytest.raises(ExecutionLimitExceeded):
+        ledger.append("two", {})
+    assert len(ledger.records()) == 1
+    assert ledger.verify()
+
+
+def test_phase7_ledger_concurrent_appends_preserve_chain():
+    ledger = EvidenceLedger(max_records=100)
+    threads = [
+        threading.Thread(target=ledger.append, args=("parallel", {"index": i}))
+        for i in range(40)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    records = ledger.export()
+    assert len(records) == 40
+    assert [item["sequence"] for item in records] == list(range(1, 41))
+    assert ledger.verify(records)
+
+
+def test_phase7_verifier_passes_independent_matching_read():
+    expected = StateEvidenceSnapshot.capture({"account": {"balance": 50}})
+    report = IndependentStateVerifier(
+        lambda: {"account": {"balance": 50}}
+    ).verify(expected)
+    assert report.verified is True
+    assert report.findings == ()
+
+
+def test_phase7_verifier_reports_nested_field_drift():
+    expected = {"account": {"balance": 50, "currency": "INR"}}
+    actual = {"account": {"balance": 20, "status": "active"}}
+    report = IndependentStateVerifier(lambda: actual).verify(expected)
+    assert report.verified is False
+    findings = {item.path: item.kind for item in report.findings}
+    assert findings == {
+        "account.balance": "value_mismatch",
+        "account.currency": "missing",
+        "account.status": "unexpected",
+    }
+
+
+def test_phase7_verifier_fails_closed_when_reader_raises():
+    def broken_reader():
+        raise RuntimeError("database unavailable")
+    report = IndependentStateVerifier(broken_reader).verify({"x": 1})
+    assert report.verified is False
+    assert report.actual_fingerprint is None
+    assert "database unavailable" in report.error
+
+
+def test_phase7_verifier_caps_number_of_findings():
+    report = IndependentStateVerifier(
+        lambda: {"a": 1, "b": 2, "c": 3},
+        max_findings=1,
+    ).verify({})
+    assert report.verified is False
+    assert len(report.findings) == 2
+    assert report.findings[-1].kind == "finding_limit_exceeded"
+
+
+def test_phase7_bundle_contains_boundaries_verification_and_valid_ledger():
+    builder = EvidenceBundleBuilder()
+    before = builder.capture({"balance": 100}, stage="before", resource_id="acct-1")
+    after = builder.capture({"balance": 75}, stage="after", resource_id="acct-1")
+    report = builder.verify(
+        {"balance": 75},
+        lambda: {"balance": 75},
+    )
+    bundle = builder.build(
+        before, after, report,
+        metadata={"run_id": "run-1", "environment": "test"},
+    )
+    exported = bundle.to_dict()
+    assert exported["before"]["fingerprint"] == before.fingerprint
+    assert exported["after"]["fingerprint"] == after.fingerprint
+    assert exported["verification"]["verified"] is True
+    assert exported["ledger_root_hash"] == bundle.ledger_root_hash
+    assert len(exported["ledger_records"]) == 4
+    assert json.loads(bundle.export_json())["bundle_id"] == bundle.bundle_id
+
+
+def test_phase7_bundle_fails_if_ledger_capacity_is_exhausted():
+    builder = EvidenceBundleBuilder(max_records=1)
+    builder.capture({"x": 1}, stage="before")
+    before = StateEvidenceSnapshot.capture({"x": 1}, stage="before")
+    after = StateEvidenceSnapshot.capture({"x": 2}, stage="after")
+    report = IndependentStateVerifier(lambda: {"x": 2}).verify({"x": 2})
+    with pytest.raises(ExecutionLimitExceeded):
+        builder.build(before, after, report)
+
+
+def test_phase7_builder_rejects_invalid_inputs():
+    builder = EvidenceBundleBuilder()
+    with pytest.raises(ValidationError):
+        builder.capture(["not", "a", "mapping"], stage="before")
+    with pytest.raises(ConfigurationError):
+        EvidenceLedger(max_records=True)
+
+
+def test_phase7_snapshot_state_cannot_be_mutated_after_capture():
+    snapshot = StateEvidenceSnapshot.capture({"nested": {"items": [1, 2]}})
+    with pytest.raises(TypeError):
+        snapshot.state["nested"]["items"].append(3)
+    with pytest.raises(TypeError):
+        snapshot.state["nested"]["new"] = True
+    assert snapshot.fingerprint == json_fingerprint(snapshot.state)
+
+
+def test_phase7_returned_ledger_record_cannot_mutate_internal_history():
+    ledger = EvidenceLedger()
+    record = ledger.append("sealed", {"value": 1})
+    record.payload["value"] = 999
+    exported = ledger.export()
+    assert exported[0]["payload"]["value"] == 1
+    detached = ledger.records()[0]
+    detached.payload["value"] = 123
+    assert ledger.export()[0]["payload"]["value"] == 1
+
+
+def test_phase7_ledger_rejects_unhashed_extra_record_fields():
+    ledger = EvidenceLedger()
+    ledger.append("event", {"value": 1})
+    exported = ledger.export()
+    exported[0]["unhashed_annotation"] = "tampered"
+    assert ledger.verify(exported) is False
+
+# ============================================================================
+# PHASE 8: DEVELOPER EXPERIENCE
+# ============================================================================
+
+from agent_integrity import (
+    AgentIntegrityConfig,
+    AgentIntegritySDK,
+    EngineConfig,
+    export_evidence_bundle,
+    load_config,
+    main as agent_integrity_main,
+    verify_evidence_bundle,
+)
+
+
+def _phase8_bundle():
+    builder = EvidenceBundleBuilder()
+    before = builder.capture({"balance": 10}, stage="before", resource_id="acct-1")
+    after = builder.capture({"balance": 7}, stage="after", resource_id="acct-1")
+    verification = builder.verify({"balance": 7}, lambda: {"balance": 7})
+    return builder.build(before, after, verification, metadata={"run_id": "phase8-test"})
+
+
+def test_phase8_config_defaults_are_valid():
+    config = AgentIntegrityConfig()
+    assert config.engine.max_tool_calls == 500
+    assert config.engine.max_evidence_records == 10000
+    assert config.evidence_path == "./agent-integrity-evidence"
+
+
+def test_phase8_config_loads_engine_values_from_mapping():
+    config = AgentIntegrityConfig.from_mapping({
+        "agent_integrity": {
+            "max_tool_calls": 25,
+            "max_evidence_records": 50,
+            "strict_json": False,
+            "evidence_path": "./evidence",
+        }
+    })
+    assert config.engine.max_tool_calls == 25
+    assert config.engine.max_evidence_records == 50
+    assert config.engine.strict_json is False
+    assert config.evidence_path == "./evidence"
+
+
+def test_phase8_config_rejects_unknown_keys():
+    with pytest.raises(ConfigurationError, match="unknown configuration keys"):
+        AgentIntegrityConfig.from_mapping({"agent_integrity": {"surprise": True}})
+
+
+def test_phase8_config_rejects_invalid_engine_values():
+    with pytest.raises(ConfigurationError, match="invalid engine configuration"):
+        AgentIntegrityConfig.from_mapping({"agent_integrity": {"max_tool_calls": 0}})
+
+
+def test_phase8_config_rejects_non_boolean_flags():
+    with pytest.raises(ConfigurationError):
+        AgentIntegrityConfig.from_mapping({"agent_integrity": {"strict_json": "false"}})
+
+
+def test_phase8_config_requires_non_empty_evidence_path():
+    with pytest.raises(ConfigurationError):
+        AgentIntegrityConfig(evidence_path="  ")
+
+
+def test_phase8_load_config_reads_toml(tmp_path):
+    path = tmp_path / "agent-integrity.toml"
+    path.write_text('[agent_integrity]\nmax_tool_calls = 12\nstrict_json = false\nevidence_path = "./runs"\n', encoding="utf-8")
+    config = load_config(path)
+    assert config.engine.max_tool_calls == 12
+    assert config.engine.strict_json is False
+    assert config.evidence_path == "./runs"
+
+
+def test_phase8_load_config_reports_missing_file(tmp_path):
+    with pytest.raises(ConfigurationError, match="not found"):
+        load_config(tmp_path / "missing.toml")
+
+
+def test_phase8_load_config_rejects_invalid_toml(tmp_path):
+    path = tmp_path / "broken.toml"
+    path.write_text("[agent_integrity\n", encoding="utf-8")
+    with pytest.raises(ConfigurationError, match="parse TOML"):
+        load_config(path)
+
+
+def test_phase8_bundle_verifier_accepts_valid_bundle():
+    assert verify_evidence_bundle(_phase8_bundle().to_dict()) is True
+
+
+def test_phase8_bundle_verifier_detects_state_tampering():
+    document = _phase8_bundle().to_dict()
+    document["after"]["state"]["balance"] = 999
+    assert verify_evidence_bundle(document) is False
+
+
+def test_phase8_bundle_verifier_detects_ledger_tampering():
+    document = _phase8_bundle().to_dict()
+    document["ledger_records"][0]["payload"]["stage"] = "rewritten"
+    assert verify_evidence_bundle(document) is False
+
+
+def test_phase8_bundle_verifier_detects_root_hash_mismatch():
+    document = _phase8_bundle().to_dict()
+    document["ledger_root_hash"] = "f" * 64
+    assert verify_evidence_bundle(document) is False
+
+
+def test_phase8_bundle_verifier_rejects_unknown_top_level_fields():
+    document = _phase8_bundle().to_dict()
+    document["unhashed"] = "data"
+    assert verify_evidence_bundle(document) is False
+
+
+def test_phase8_bundle_verifier_rejects_boolean_schema_version():
+    document = _phase8_bundle().to_dict()
+    document["schema_version"] = True
+    assert verify_evidence_bundle(document) is False
+
+
+def test_phase8_export_is_atomic_json_and_verifiable(tmp_path):
+    destination = tmp_path / "nested" / "bundle.json"
+    path = export_evidence_bundle(_phase8_bundle(), destination)
+    assert path == destination
+    assert json.loads(path.read_text(encoding="utf-8"))["schema_version"] == 1
+    assert AgentIntegritySDK.verify_bundle_file(path) is True
+    assert list(destination.parent.glob("*.tmp")) == []
+
+
+def test_phase8_export_rejects_non_bundle_input(tmp_path):
+    with pytest.raises(ValidationError):
+        export_evidence_bundle({}, tmp_path / "bundle.json")
+
+
+def test_phase8_sdk_accepts_engine_config_and_records_events():
+    sdk = AgentIntegritySDK(EngineConfig(max_tool_calls=10))
+    event = sdk.record_tool_call("lookup", {"id": "x"}, output={"ok": True})
+    assert event.tool_name == "lookup"
+    assert len(sdk.events) == 1
+    assert sdk.ledger.max_records == 10000
+
+
+def test_phase8_sdk_registers_and_runs_callable_adapter():
+    sdk = AgentIntegritySDK()
+    sdk.register_adapter(CallableAgentAdapter(framework="custom"))
+    result = sdk.run("custom", lambda value: {"answer": value + 1}, 4)
+    assert result.success is True
+    assert result.output == {"answer": 5}
+
+
+def test_phase8_sdk_rejects_duplicate_adapter_registration():
+    sdk = AgentIntegritySDK()
+    sdk.register_adapter(CallableAgentAdapter(framework="custom"))
+    with pytest.raises(ConfigurationError):
+        sdk.register_adapter(CallableAgentAdapter(framework="custom"))
+
+
+def test_phase8_sdk_from_toml(tmp_path):
+    path = tmp_path / "agent-integrity.toml"
+    path.write_text("[agent_integrity]\nmax_tool_calls = 33\n", encoding="utf-8")
+    sdk = AgentIntegritySDK.from_toml(path)
+    assert sdk.config.engine.max_tool_calls == 33
+    assert sdk.events.maximum_events == 33
+
+
+def test_phase8_cli_validates_config(tmp_path, capsys):
+    path = tmp_path / "agent-integrity.toml"
+    path.write_text("[agent_integrity]\nmax_tool_calls = 15\n", encoding="utf-8")
+    assert agent_integrity_main(["config", "validate", str(path)]) == 0
+    assert '"valid": true' in capsys.readouterr().out
+
+
+def test_phase8_cli_returns_error_for_invalid_config(tmp_path, capsys):
+    path = tmp_path / "bad.toml"
+    path.write_text("[agent_integrity]\nunknown = 1\n", encoding="utf-8")
+    assert agent_integrity_main(["config", "validate", str(path)]) == 2
+    assert "ERROR:" in capsys.readouterr().out
+
+
+def test_phase8_cli_verifies_evidence_bundle(tmp_path, capsys):
+    path = tmp_path / "bundle.json"
+    path.write_text(_phase8_bundle().export_json(), encoding="utf-8")
+    assert agent_integrity_main(["evidence", "verify", str(path)]) == 0
+    assert "VALID:" in capsys.readouterr().out
+
+
+def test_phase8_cli_inspects_evidence_bundle(tmp_path, capsys):
+    path = tmp_path / "bundle.json"
+    path.write_text(_phase8_bundle().export_json(), encoding="utf-8")
+    assert agent_integrity_main(["evidence", "inspect", str(path)]) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["valid"] is True
+    assert output["ledger_records"] == 4
+
+
+def test_phase8_cli_rejects_tampered_evidence_bundle(tmp_path, capsys):
+    document = _phase8_bundle().to_dict()
+    document["after"]["state"]["balance"] = -100
+    path = tmp_path / "tampered.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    assert agent_integrity_main(["evidence", "verify", str(path)]) == 1
+    assert "INVALID:" in capsys.readouterr().out
+
+
+def test_phase8_cli_exports_validated_bundle(tmp_path, capsys):
+    source = tmp_path / "source.json"
+    target = tmp_path / "out" / "copy.json"
+    source.write_text(_phase8_bundle().export_json(), encoding="utf-8")
+    assert agent_integrity_main(["evidence", "export", str(source), "--output", str(target)]) == 0
+    assert verify_evidence_bundle(json.loads(target.read_text(encoding="utf-8")))
+    assert "EXPORTED:" in capsys.readouterr().out
+
+
+def test_phase8_cli_returns_error_for_missing_evidence_file(tmp_path, capsys):
+    assert agent_integrity_main(["evidence", "verify", str(tmp_path / "missing.json")]) == 2
+    assert "ERROR:" in capsys.readouterr().out
+
+
+def test_phase8_bundle_verifier_binds_snapshots_to_ledger_even_if_refingerprinted():
+    document = _phase8_bundle().to_dict()
+    document["after"]["state"]["balance"] = 12345
+    document["after"]["fingerprint"] = json_fingerprint(document["after"]["state"])
+    assert verify_evidence_bundle(document) is False
+
+
+def test_phase8_config_rejects_unrecognized_top_level_sections():
+    with pytest.raises(ConfigurationError, match="unknown top-level"):
+        AgentIntegrityConfig.from_mapping({
+            "agent_integrity": {"max_tool_calls": 10},
+            "unrelated": {"enabled": True},
+        })
+
+
+def test_phase8_bundle_verifier_binds_metadata_and_bundle_id_to_ledger():
+    document = _phase8_bundle().to_dict()
+    document["metadata"]["run_id"] = "forged-run"
+    assert verify_evidence_bundle(document) is False
+    document = _phase8_bundle().to_dict()
+    document["bundle_id"] = "forged-id"
+    assert verify_evidence_bundle(document) is False

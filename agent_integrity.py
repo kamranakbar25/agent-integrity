@@ -10178,3 +10178,737 @@ class AdversarialScenarioRunner:
     def clear_history(self):
         with self._lock:
             self._history.clear()
+
+
+# ============================================================================
+# PHASE 7: STATE VERIFICATION & EVIDENCE INFRASTRUCTURE
+# ============================================================================
+
+
+class _FrozenJSONDict(dict):
+    """JSON dict that rejects mutation after a snapshot has been sealed."""
+    def _immutable(self, *args, **kwargs):
+        raise TypeError("evidence snapshot state is immutable")
+    __setitem__ = __delitem__ = clear = pop = popitem = setdefault = update = __ior__ = _immutable
+
+
+class _FrozenJSONList(list):
+    """JSON list that rejects mutation after a snapshot has been sealed."""
+    def _immutable(self, *args, **kwargs):
+        raise TypeError("evidence snapshot state is immutable")
+    __setitem__ = __delitem__ = append = clear = extend = insert = pop = remove = reverse = sort = __iadd__ = __imul__ = _immutable
+
+
+def _freeze_evidence_json(value: Any) -> Any:
+    if isinstance(value, dict):
+        return _FrozenJSONDict({key: _freeze_evidence_json(item) for key, item in value.items()})
+    if isinstance(value, list):
+        return _FrozenJSONList(_freeze_evidence_json(item) for item in value)
+    return value
+
+
+@dataclass(frozen=True)
+class StateEvidenceSnapshot:
+    """Detached, fingerprinted snapshot of externally observed JSON state."""
+    state: Mapping[str, Any]
+    fingerprint: str
+    captured_at: str
+    stage: str = "snapshot"
+    resource_id: str | None = None
+    version: int | str | None = None
+
+    def __post_init__(self) -> None:
+        normalized = normalize_json(dict(self.state))
+        if not isinstance(normalized, dict):
+            raise ValidationError("snapshot state must be a mapping")
+        object.__setattr__(self, "state", _freeze_evidence_json(normalized))
+        expected = json_fingerprint(normalized)
+        if self.fingerprint != expected:
+            raise EvidenceIntegrityError("snapshot fingerprint does not match state")
+        require_non_empty_string(self.stage, "stage", 64)
+        if self.resource_id is not None:
+            require_non_empty_string(self.resource_id, "resource_id", 256)
+        if self.version is not None and (
+            isinstance(self.version, bool) or not isinstance(self.version, (int, str))
+        ):
+            raise ValidationError("version must be an integer, string, or None")
+
+    @classmethod
+    def capture(
+        cls,
+        state: Mapping[str, Any],
+        *,
+        stage: str = "snapshot",
+        resource_id: str | None = None,
+        version: int | str | None = None,
+    ) -> "StateEvidenceSnapshot":
+        normalized = normalize_json(dict(require_mapping(state, "state")))
+        return cls(
+            state=normalized,
+            fingerprint=json_fingerprint(normalized),
+            captured_at=utc_timestamp(),
+            stage=require_non_empty_string(stage, "stage", 64),
+            resource_id=resource_id,
+            version=version,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "state": normalize_json(dict(self.state)),
+            "fingerprint": self.fingerprint,
+            "captured_at": self.captured_at,
+            "stage": self.stage,
+            "resource_id": self.resource_id,
+            "version": self.version,
+        }
+
+
+@dataclass(frozen=True)
+class IntegrityEvidenceRecord:
+    sequence: int
+    event_type: str
+    payload: Mapping[str, Any]
+    recorded_at: str
+    previous_hash: str
+    record_hash: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "sequence": self.sequence,
+            "event_type": self.event_type,
+            "payload": normalize_json(dict(self.payload)),
+            "recorded_at": self.recorded_at,
+            "previous_hash": self.previous_hash,
+            "record_hash": self.record_hash,
+        }
+
+
+class EvidenceLedger:
+    """Thread-safe append-only, hash-chained evidence ledger."""
+
+    GENESIS_HASH = "0" * 64
+
+    def __init__(self, max_records: int = 10000):
+        if isinstance(max_records, bool) or not isinstance(max_records, int) or max_records <= 0:
+            raise ConfigurationError("max_records must be a positive integer")
+        self.max_records = max_records
+        self._records: list[IntegrityEvidenceRecord] = []
+        self._lock = threading.RLock()
+
+    @staticmethod
+    def _record_hash(
+        sequence: int,
+        event_type: str,
+        payload: Mapping[str, Any],
+        recorded_at: str,
+        previous_hash: str,
+    ) -> str:
+        return json_fingerprint({
+            "sequence": sequence,
+            "event_type": event_type,
+            "payload": dict(payload),
+            "recorded_at": recorded_at,
+            "previous_hash": previous_hash,
+        })
+
+    @staticmethod
+    def _detached_record(record: IntegrityEvidenceRecord) -> IntegrityEvidenceRecord:
+        return IntegrityEvidenceRecord(
+            sequence=record.sequence,
+            event_type=record.event_type,
+            payload=normalize_json(dict(record.payload)),
+            recorded_at=record.recorded_at,
+            previous_hash=record.previous_hash,
+            record_hash=record.record_hash,
+        )
+
+    def append(
+        self,
+        event_type: str,
+        payload: Mapping[str, Any] | None = None,
+    ) -> IntegrityEvidenceRecord:
+        event_type = require_non_empty_string(event_type, "event_type", 128)
+        normalized = normalize_json(dict(payload or {}))
+        if not isinstance(normalized, dict):
+            raise ValidationError("evidence payload must be a mapping")
+        with self._lock:
+            if len(self._records) >= self.max_records:
+                raise ExecutionLimitExceeded("Evidence ledger capacity exceeded")
+            sequence = len(self._records) + 1
+            previous_hash = (
+                self._records[-1].record_hash if self._records else self.GENESIS_HASH
+            )
+            recorded_at = utc_timestamp()
+            digest = self._record_hash(
+                sequence, event_type, normalized, recorded_at, previous_hash
+            )
+            record = IntegrityEvidenceRecord(
+                sequence=sequence,
+                event_type=event_type,
+                payload=normalized,
+                recorded_at=recorded_at,
+                previous_hash=previous_hash,
+                record_hash=digest,
+            )
+            self._records.append(record)
+            return self._detached_record(record)
+
+    def records(self) -> tuple[IntegrityEvidenceRecord, ...]:
+        with self._lock:
+            return tuple(self._detached_record(item) for item in self._records)
+
+    def export(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [record.to_dict() for record in self._records]
+
+    @property
+    def root_hash(self) -> str:
+        with self._lock:
+            return self._records[-1].record_hash if self._records else self.GENESIS_HASH
+
+    def verify(self, records: Sequence[Mapping[str, Any]] | None = None) -> bool:
+        try:
+            candidate = self.export() if records is None else normalize_json(list(records))
+            if not isinstance(candidate, list):
+                return False
+            previous_hash = self.GENESIS_HASH
+            for index, raw in enumerate(candidate, start=1):
+                if not isinstance(raw, dict):
+                    return False
+                if set(raw) != {
+                    "sequence", "event_type", "payload", "recorded_at",
+                    "previous_hash", "record_hash",
+                }:
+                    return False
+                sequence = raw["sequence"]
+                event_type = raw["event_type"]
+                payload = raw["payload"]
+                recorded_at = raw["recorded_at"]
+                supplied_previous = raw["previous_hash"]
+                supplied_hash = raw["record_hash"]
+                if isinstance(sequence, bool) or sequence != index:
+                    return False
+                if supplied_previous != previous_hash:
+                    return False
+                if not isinstance(event_type, str) or not isinstance(payload, dict):
+                    return False
+                expected_hash = self._record_hash(
+                    sequence, event_type, payload, recorded_at, supplied_previous
+                )
+                if not hmac.compare_digest(str(supplied_hash), expected_hash):
+                    return False
+                previous_hash = expected_hash
+        except Exception:
+            return False
+        return True
+
+    def verify_integrity(self, records: Sequence[Mapping[str, Any]] | None = None) -> bool:
+        return self.verify(records)
+
+
+@dataclass(frozen=True)
+class StateDriftFinding:
+    path: str
+    kind: str
+    expected: Any = None
+    actual: Any = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "path": self.path,
+            "kind": self.kind,
+            "expected": normalize_json(self.expected),
+            "actual": normalize_json(self.actual),
+        }
+
+
+@dataclass(frozen=True)
+class StateVerificationReport:
+    verified: bool
+    expected_fingerprint: str
+    actual_fingerprint: str | None
+    findings: tuple[StateDriftFinding, ...]
+    checked_at: str
+    error: str | None = None
+
+    @property
+    def success(self) -> bool:
+        return self.verified
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "verified": self.verified,
+            "success": self.success,
+            "expected_fingerprint": self.expected_fingerprint,
+            "actual_fingerprint": self.actual_fingerprint,
+            "findings": [item.to_dict() for item in self.findings],
+            "checked_at": self.checked_at,
+            "error": self.error,
+        }
+
+
+class IndependentStateVerifier:
+    """Compares an expected snapshot with a fresh read from an independent source."""
+
+    def __init__(self, reader: Callable[[], Mapping[str, Any]], *, max_findings: int = 1000):
+        require_callable(reader, "reader")
+        if isinstance(max_findings, bool) or not isinstance(max_findings, int) or max_findings <= 0:
+            raise ConfigurationError("max_findings must be a positive integer")
+        self.reader = reader
+        self.max_findings = max_findings
+
+    @staticmethod
+    def _diff(expected: Any, actual: Any, path: str, findings: list[StateDriftFinding]) -> None:
+        if isinstance(expected, dict) and isinstance(actual, dict):
+            for key in sorted(expected.keys() - actual.keys()):
+                findings.append(StateDriftFinding(
+                    path=f"{path}.{key}" if path else key,
+                    kind="missing",
+                    expected=expected[key],
+                    actual=None,
+                ))
+            for key in sorted(actual.keys() - expected.keys()):
+                findings.append(StateDriftFinding(
+                    path=f"{path}.{key}" if path else key,
+                    kind="unexpected",
+                    expected=None,
+                    actual=actual[key],
+                ))
+            for key in sorted(expected.keys() & actual.keys()):
+                IndependentStateVerifier._diff(
+                    expected[key], actual[key],
+                    f"{path}.{key}" if path else key, findings
+                )
+            return
+        if expected != actual:
+            findings.append(StateDriftFinding(
+                path=path or "$",
+                kind="value_mismatch",
+                expected=expected,
+                actual=actual,
+            ))
+
+    def verify(
+        self,
+        expected: StateEvidenceSnapshot | Mapping[str, Any],
+    ) -> StateVerificationReport:
+        if isinstance(expected, StateEvidenceSnapshot):
+            expected_state = normalize_json(dict(expected.state))
+            expected_fingerprint = expected.fingerprint
+        else:
+            expected_state = normalize_json(dict(require_mapping(expected, "expected")))
+            expected_fingerprint = json_fingerprint(expected_state)
+        try:
+            observed = self.reader()
+            actual_state = normalize_json(dict(require_mapping(observed, "reader result")))
+            actual_fingerprint = json_fingerprint(actual_state)
+            findings: list[StateDriftFinding] = []
+            self._diff(expected_state, actual_state, "", findings)
+            if len(findings) > self.max_findings:
+                findings = findings[:self.max_findings]
+                findings.append(StateDriftFinding(
+                    path="$", kind="finding_limit_exceeded",
+                    expected=self.max_findings, actual="truncated"
+                ))
+            return StateVerificationReport(
+                verified=(expected_fingerprint == actual_fingerprint and not findings),
+                expected_fingerprint=expected_fingerprint,
+                actual_fingerprint=actual_fingerprint,
+                findings=tuple(findings),
+                checked_at=utc_timestamp(),
+            )
+        except Exception as exc:
+            return StateVerificationReport(
+                verified=False,
+                expected_fingerprint=expected_fingerprint,
+                actual_fingerprint=None,
+                findings=(),
+                checked_at=utc_timestamp(),
+                error=f"{type(exc).__name__}: {str(exc)[:500]}",
+            )
+
+
+@dataclass(frozen=True)
+class EvidenceBundle:
+    bundle_id: str
+    before: StateEvidenceSnapshot
+    after: StateEvidenceSnapshot
+    verification: StateVerificationReport
+    ledger_records: tuple[Mapping[str, Any], ...]
+    ledger_root_hash: str
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": 1,
+            "bundle_id": self.bundle_id,
+            "before": self.before.to_dict(),
+            "after": self.after.to_dict(),
+            "verification": self.verification.to_dict(),
+            "ledger_records": [normalize_json(dict(item)) for item in self.ledger_records],
+            "ledger_root_hash": self.ledger_root_hash,
+            "metadata": normalize_json(dict(self.metadata)),
+        }
+
+    def export_json(self, *, indent: int = 2) -> str:
+        if isinstance(indent, bool) or not isinstance(indent, int) or not 0 <= indent <= 8:
+            raise ValidationError("indent must be an integer between 0 and 8")
+        return json.dumps(
+            self.to_dict(), ensure_ascii=False, sort_keys=True,
+            indent=indent, allow_nan=False,
+        )
+
+
+class EvidenceBundleBuilder:
+    """Captures state boundaries, runs independent verification, and seals evidence."""
+
+    def __init__(
+        self,
+        ledger: EvidenceLedger | None = None,
+        *,
+        max_records: int = 10000,
+    ):
+        self.ledger = ledger if ledger is not None else EvidenceLedger(max_records=max_records)
+        if not isinstance(self.ledger, EvidenceLedger):
+            raise ValidationError("ledger must be an EvidenceLedger")
+
+    def capture(
+        self,
+        state: Mapping[str, Any],
+        *,
+        stage: str,
+        resource_id: str | None = None,
+        version: int | str | None = None,
+    ) -> StateEvidenceSnapshot:
+        snapshot = StateEvidenceSnapshot.capture(
+            state, stage=stage, resource_id=resource_id, version=version
+        )
+        self.ledger.append("state_snapshot", snapshot.to_dict())
+        return snapshot
+
+    def verify(
+        self,
+        expected: StateEvidenceSnapshot | Mapping[str, Any],
+        reader: Callable[[], Mapping[str, Any]],
+        *,
+        max_findings: int = 1000,
+    ) -> StateVerificationReport:
+        report = IndependentStateVerifier(
+            reader, max_findings=max_findings
+        ).verify(expected)
+        self.ledger.append("state_verification", report.to_dict())
+        return report
+
+    def build(
+        self,
+        before: StateEvidenceSnapshot,
+        after: StateEvidenceSnapshot,
+        verification: StateVerificationReport,
+        *,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> EvidenceBundle:
+        if not isinstance(before, StateEvidenceSnapshot) or not isinstance(after, StateEvidenceSnapshot):
+            raise ValidationError("before and after must be StateEvidenceSnapshot instances")
+        if not isinstance(verification, StateVerificationReport):
+            raise ValidationError("verification must be a StateVerificationReport")
+        normalized_metadata = normalize_json(dict(metadata or {}))
+        if not isinstance(normalized_metadata, dict):
+            raise ValidationError("metadata must be a mapping")
+        bundle_id = new_id("evidence")
+        self.ledger.append("evidence_bundle_sealed", {
+            "bundle_id": bundle_id,
+            "before_fingerprint": before.fingerprint,
+            "after_fingerprint": after.fingerprint,
+            "verified": verification.verified,
+            "metadata_fingerprint": json_fingerprint(normalized_metadata),
+        })
+        records = tuple(self.ledger.export())
+        root_hash = self.ledger.root_hash
+        if not self.ledger.verify(records):
+            raise EvidenceIntegrityError("Evidence ledger failed integrity verification")
+        return EvidenceBundle(
+            bundle_id=bundle_id,
+            before=before,
+            after=after,
+            verification=verification,
+            ledger_records=records,
+            ledger_root_hash=root_hash,
+            metadata=normalized_metadata,
+        )
+
+# ============================================================================
+# PHASE 8: DEVELOPER EXPERIENCE (SDK, CONFIGURATION, EXPORT, CLI)
+# ============================================================================
+
+@dataclass(frozen=True)
+class AgentIntegrityConfig:
+    """Validated application configuration loaded from agent-integrity.toml."""
+    engine: EngineConfig = field(default_factory=EngineConfig)
+    evidence_path: str = "./agent-integrity-evidence"
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.engine, EngineConfig):
+            raise ConfigurationError("engine must be an EngineConfig")
+        if not isinstance(self.evidence_path, str) or not self.evidence_path.strip():
+            raise ConfigurationError("evidence_path must be a non-empty string")
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, Any]) -> "AgentIntegrityConfig":
+        if not isinstance(value, Mapping):
+            raise ConfigurationError("configuration must be a mapping")
+        root = dict(value)
+        if "agent_integrity" in root:
+            unknown_sections = set(root) - {"agent_integrity"}
+            if unknown_sections:
+                raise ConfigurationError(
+                    "unknown top-level configuration sections: " + ", ".join(sorted(unknown_sections))
+                )
+            section = root["agent_integrity"]
+        else:
+            section = root
+        if not isinstance(section, Mapping):
+            raise ConfigurationError("[agent_integrity] must be a TOML table")
+        allowed = set(EngineConfig.__dataclass_fields__) | {"evidence_path"}
+        unknown = set(section) - allowed
+        if unknown:
+            raise ConfigurationError(
+                "unknown configuration keys: " + ", ".join(sorted(unknown))
+            )
+        engine_values = {key: item for key, item in section.items() if key in EngineConfig.__dataclass_fields__}
+        try:
+            engine = EngineConfig(**engine_values)
+        except (TypeError, ValueError) as exc:
+            raise ConfigurationError(f"invalid engine configuration: {exc}") from exc
+        return cls(engine=engine, evidence_path=section.get("evidence_path", "./agent-integrity-evidence"))
+
+
+def load_config(path: str | os.PathLike[str] = "agent-integrity.toml") -> AgentIntegrityConfig:
+    """Load strict TOML configuration. Missing files and invalid keys fail closed."""
+    config_path = Path(path)
+    if not config_path.is_file():
+        raise ConfigurationError(f"configuration file not found: {config_path}")
+    try:
+        try:
+            import tomllib
+        except ImportError:  # Python 3.10 compatibility when tomli is installed.
+            import tomli as tomllib  # type: ignore[no-redef]
+        with config_path.open("rb") as stream:
+            parsed = tomllib.load(stream)
+    except ModuleNotFoundError as exc:
+        raise ConfigurationError("TOML support requires Python 3.11+ or the 'tomli' package") from exc
+    except Exception as exc:
+        raise ConfigurationError(f"could not parse TOML configuration: {exc}") from exc
+    return AgentIntegrityConfig.from_mapping(parsed)
+
+
+def verify_evidence_bundle(document: Mapping[str, Any]) -> bool:
+    """Verify a serialized evidence bundle's schema, state fingerprints and hash chain."""
+    try:
+        if not isinstance(document, Mapping):
+            return False
+        required = {"schema_version", "bundle_id", "before", "after", "verification", "ledger_records", "ledger_root_hash", "metadata"}
+        if set(document) != required or isinstance(document.get("schema_version"), bool) or document.get("schema_version") != 1:
+            return False
+        if not isinstance(document.get("bundle_id"), str) or not document["bundle_id"]:
+            return False
+        for key in ("before", "after"):
+            snapshot = document[key]
+            if not isinstance(snapshot, Mapping) or not isinstance(snapshot.get("state"), Mapping):
+                return False
+            if json_fingerprint(dict(snapshot["state"])) != snapshot.get("fingerprint"):
+                return False
+        if not isinstance(document.get("verification"), Mapping):
+            return False
+        if not isinstance(document.get("metadata"), Mapping):
+            return False
+        verification = document["verification"]
+        if not isinstance(verification.get("verified"), bool):
+            return False
+        records = document.get("ledger_records")
+        if not isinstance(records, list) or not EvidenceLedger().verify(records):
+            return False
+        # Bind the human-readable bundle fields back to the hash-chained ledger.
+        # A valid hash chain alone is insufficient if exported top-level fields
+        # can be independently replaced while the original chain is retained.
+        snapshot_payloads = [
+            item["payload"] for item in records
+            if item.get("event_type") == "state_snapshot"
+        ]
+        verification_payloads = [
+            item["payload"] for item in records
+            if item.get("event_type") == "state_verification"
+        ]
+        sealed_payloads = [
+            item["payload"] for item in records
+            if item.get("event_type") == "evidence_bundle_sealed"
+        ]
+        before_fp = document["before"]["fingerprint"]
+        after_fp = document["after"]["fingerprint"]
+        if not any(json_fingerprint(item) == json_fingerprint(dict(document["before"])) for item in snapshot_payloads):
+            return False
+        if not any(json_fingerprint(item) == json_fingerprint(dict(document["after"])) for item in snapshot_payloads):
+            return False
+        if not any(json_fingerprint(item) == json_fingerprint(dict(verification)) for item in verification_payloads):
+            return False
+        if not any(
+            item.get("bundle_id") == document.get("bundle_id")
+            and item.get("before_fingerprint") == before_fp
+            and item.get("after_fingerprint") == after_fp
+            and item.get("verified") == verification.get("verified")
+            and item.get("metadata_fingerprint") == json_fingerprint(dict(document["metadata"]))
+            for item in sealed_payloads
+        ):
+            return False
+        root = records[-1]["record_hash"] if records else EvidenceLedger.GENESIS_HASH
+        return hmac.compare_digest(str(document.get("ledger_root_hash", "")), root)
+    except Exception:
+        return False
+
+
+def export_evidence_bundle(
+    bundle: EvidenceBundle,
+    destination: str | os.PathLike[str],
+    *,
+    indent: int = 2,
+) -> Path:
+    """Atomically export a verified evidence bundle as UTF-8 JSON."""
+    if not isinstance(bundle, EvidenceBundle):
+        raise ValidationError("bundle must be an EvidenceBundle")
+    document = bundle.to_dict()
+    if not verify_evidence_bundle(document):
+        raise EvidenceIntegrityError("refusing to export an invalid evidence bundle")
+    target = Path(destination)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    temporary = target.with_name(target.name + f".{uuid.uuid4().hex}.tmp")
+    try:
+        temporary.write_text(bundle.export_json(indent=indent), encoding="utf-8")
+        os.replace(temporary, target)
+    finally:
+        try:
+            temporary.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return target
+
+
+class AgentIntegritySDK:
+    """Small stable facade for embedding Agent Integrity into Python applications."""
+
+    def __init__(self, config: AgentIntegrityConfig | EngineConfig | None = None):
+        if config is None:
+            config = AgentIntegrityConfig()
+        elif isinstance(config, EngineConfig):
+            config = AgentIntegrityConfig(engine=config)
+        if not isinstance(config, AgentIntegrityConfig):
+            raise ConfigurationError("config must be AgentIntegrityConfig or EngineConfig")
+        self.config = config
+        self.events = AgentEventCollector(maximum_events=config.engine.max_tool_calls)
+        self.ledger = EvidenceLedger(max_records=config.engine.max_evidence_records)
+        self.evidence = EvidenceBundleBuilder(self.ledger)
+        self.adapters = AgentAdapterRegistry()
+        self.runner = AgentAdapterRunner()
+
+    @classmethod
+    def from_toml(cls, path: str | os.PathLike[str] = "agent-integrity.toml") -> "AgentIntegritySDK":
+        return cls(load_config(path))
+
+    def register_adapter(self, adapter: AgentAdapter, *, overwrite: bool = False) -> AgentAdapter:
+        return self.adapters.register(adapter, overwrite=overwrite)
+
+    def run(self, framework: str, agent: Any, input: Any, *, context: Any = None, metadata: Mapping[str, Any] | None = None) -> AgentRunResult:
+        adapter = self.adapters.get(framework)
+        return self.runner.execute(adapter, agent, input, context=context, metadata=metadata)
+
+    def record_tool_call(self, tool_name: str, arguments: Mapping[str, Any], **kwargs: Any) -> AgentToolCallEvent:
+        return self.events.record_tool_call(tool_name, arguments, **kwargs)
+
+    def export_bundle(self, bundle: EvidenceBundle, destination: str | os.PathLike[str]) -> Path:
+        return export_evidence_bundle(bundle, destination)
+
+    @staticmethod
+    def verify_bundle_file(path: str | os.PathLike[str]) -> bool:
+        try:
+            document = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return False
+        return verify_evidence_bundle(document)
+
+
+def _build_cli_parser():
+    import argparse
+    parser = argparse.ArgumentParser(
+        prog="agent-integrity",
+        description="Verify AI agent actions and evidence bundles.",
+    )
+    parser.add_argument("--version", action="version", version=f"Agent Integrity {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+    config_parser = sub.add_parser("config", help="Configuration utilities")
+    config_sub = config_parser.add_subparsers(dest="config_command", required=True)
+    validate_config = config_sub.add_parser("validate", help="Validate a TOML configuration")
+    validate_config.add_argument("path", nargs="?", default="agent-integrity.toml")
+    evidence_parser = sub.add_parser("evidence", help="Evidence bundle utilities")
+    evidence_sub = evidence_parser.add_subparsers(dest="evidence_command", required=True)
+    verify_parser = evidence_sub.add_parser("verify", help="Verify bundle fingerprints and ledger chain")
+    verify_parser.add_argument("path")
+    inspect_parser = evidence_sub.add_parser("inspect", help="Print a bundle summary")
+    inspect_parser.add_argument("path")
+    export_parser = evidence_sub.add_parser("export", help="Validate and re-export a bundle as JSON")
+    export_parser.add_argument("path")
+    export_parser.add_argument("--output", "-o", required=True)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Command-line entry point. Returns a process exit code."""
+    parser = _build_cli_parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "config" and args.config_command == "validate":
+            config = load_config(args.path)
+            print(json.dumps({"valid": True, "evidence_path": config.evidence_path, "engine": asdict(config.engine)}, indent=2))
+            return 0
+        if args.command == "evidence":
+            try:
+                document = json.loads(Path(args.path).read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                print(f"ERROR: cannot read evidence bundle: {exc}")
+                return 2
+            valid = verify_evidence_bundle(document)
+            if not valid:
+                print("INVALID: evidence bundle verification failed")
+                return 1
+            if args.evidence_command == "verify":
+                print("VALID: evidence bundle fingerprints and hash chain verified")
+                return 0
+            if args.evidence_command == "inspect":
+                summary = {
+                    "valid": True,
+                    "bundle_id": document["bundle_id"],
+                    "before_fingerprint": document["before"]["fingerprint"],
+                    "after_fingerprint": document["after"]["fingerprint"],
+                    "state_verified": bool(document["verification"].get("verified")),
+                    "ledger_records": len(document["ledger_records"]),
+                    "ledger_root_hash": document["ledger_root_hash"],
+                }
+                print(json.dumps(summary, indent=2))
+                return 0
+            if args.evidence_command == "export":
+                target = Path(args.output)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                temp = target.with_name(target.name + f".{uuid.uuid4().hex}.tmp")
+                try:
+                    temp.write_text(json.dumps(document, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False), encoding="utf-8")
+                    os.replace(temp, target)
+                finally:
+                    temp.unlink(missing_ok=True)
+                print(f"EXPORTED: {target}")
+                return 0
+    except (AgentIntegrityError, OSError, TypeError, ValueError) as exc:
+        print(f"ERROR: {exc}")
+        return 2
+    parser.error("unsupported command")
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
