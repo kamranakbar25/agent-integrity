@@ -1,2560 +1,3081 @@
-
 import threading
+
 import time
 
 import pytest
+
 from agent_integrity import RunStatus
 
-from agent_integrity import (
-    AgentIntegrityError,
-    AssertionDefinition,
-    AssertionEngine,
-    ChaosEngine,
-    ChaosFaultRule,
-    ConfigurationError,
-    ConcurrentExecutionRunner,
-    ConcurrentStressRunner,
-    ExecutionContext,
-    ExecutionError,
-    ExecutionLimitExceeded,
-    ExecutionTimeoutExecutor,
-    IdempotencyConflict,
-    IdempotencyStore,
-    IdempotencyUncertain,
-    InvalidArgumentsError,
-    PolicyEngine,
-    PolicyMiddleware,
-    PolicyRule,
-    RecoveryCheck,
-    RecoveryVerifier,
-    ResilientToolExecutor,
-    ResourceLockManager,
-    ResourceLockingExecutor,
-    RetryExecutor,
-    RetryPolicy,
-    SerializationError,
-    ToolCallRequest,
-    ToolConcurrencyLimiter,
-    ToolInterceptor,
-    ToolRegistry,
-    ToolSchemaValidator,
-    UnknownToolError,
-    ValidationError,
-    canonical_json,
-    json_fingerprint,
-    normalize_json,
-    sha256,
-    validate_tool_arguments,
-)
+from agent_integrity import AgentIntegrityError, AssertionDefinition, AssertionEngine, ChaosEngine, ChaosFaultRule, ConfigurationError, ConcurrentExecutionRunner, ConcurrentStressRunner, ExecutionContext, ExecutionError, ExecutionLimitExceeded, ExecutionTimeoutExecutor, IdempotencyConflict, IdempotencyStore, IdempotencyUncertain, InvalidArgumentsError, PolicyEngine, PolicyMiddleware, PolicyRule, RecoveryCheck, RecoveryVerifier, ResilientToolExecutor, ResourceLockManager, ResourceLockingExecutor, RetryExecutor, RetryPolicy, SerializationError, ToolCallRequest, ToolConcurrencyLimiter, ToolInterceptor, ToolRegistry, ToolSchemaValidator, UnknownToolError, ValidationError, canonical_json, json_fingerprint, normalize_json, sha256, validate_tool_arguments
 
-
-# ============================================================
-# Shared test helpers
-# ============================================================
-
-def make_registry():
-    registry = ToolRegistry()
-    registry.register(
-        name="add",
-        description="Add two numbers",
-        handler=lambda a, b: {"result": a + b},
-        input_schema={
-            "type": "object",
-            "properties": {
-                "a": {"type": "number"},
-                "b": {"type": "number"},
-            },
-            "required": ["a", "b"],
-            "additionalProperties": False,
-        },
-    )
-    return registry
-
-
-def make_request(tool_name="add", arguments=None, **kwargs):
-    return ToolCallRequest(
-        tool_name=tool_name,
-        arguments=(
-            {"a": 2, "b": 3}
-            if arguments is None
-            else arguments
-        ),
-        **kwargs,
-    )
-
-
-class FakeExecutor:
-    def __init__(self, result=None, error=None):
-        self.result = result
-        self.error = error
-        self.calls = 0
-
-    def execute(self, request, *args, **kwargs):
-        self.calls += 1
-        if self.error:
-            raise self.error
-        return self.result
-
-
-# ============================================================
-# 1. Serialization and utility tests
-# ============================================================
-
-def test_normalize_json_detaches_nested_data():
-    original = {"user": {"name": "Kamran"}, "items": [1, 2]}
-    normalized = normalize_json(original)
-
-    normalized["user"]["name"] = "Changed"
-    normalized["items"].append(3)
-
-    assert original["user"]["name"] == "Kamran"
-    assert original["items"] == [1, 2]
-
-
-def test_normalize_json_rejects_unsupported_object():
-    with pytest.raises((SerializationError, TypeError)):
-        normalize_json({"bad": object()})
-
-
-def test_normalize_json_rejects_circular_reference():
-    value = {}
-    value["self"] = value
-
-    with pytest.raises((SerializationError, ValueError)):
-        normalize_json(value)
-
-
-def test_canonical_json_is_deterministic():
-    first = {"b": 2, "a": 1}
-    second = {"a": 1, "b": 2}
-
-    assert canonical_json(first) == canonical_json(second)
-
-
-def test_json_fingerprint_is_deterministic():
-    assert json_fingerprint({"a": 1}) == json_fingerprint({"a": 1})
-    assert json_fingerprint({"a": 1}) != json_fingerprint({"a": 2})
-
-
-def test_sha256_accepts_string_and_bytes():
-    assert sha256("agent-integrity") == sha256(b"agent-integrity")
-
-
-def test_validate_tool_arguments_requires_dictionary():
-    with pytest.raises(InvalidArgumentsError):
-        validate_tool_arguments(["not", "a", "dict"])
-
-
-def test_schema_validator_rejects_wrong_type():
-    with pytest.raises(ValidationError):
-        ToolSchemaValidator.validate(
-            {"age": "twenty"},
-            {
-                "type": "object",
-                "properties": {
-                    "age": {"type": "integer"},
-                },
-                "required": ["age"],
-            },
-        )
-
-
-# ============================================================
-# 2. Execution context and lifecycle
-# ============================================================
-
-def test_execution_context_initialization_and_start():
-    context = ExecutionContext(test_id="context-test")
-
-    assert context.status.value in ("created", "pending")
-
-    context.initialize()
-    context.start()
-
-    assert context.status.value == "running"
-
-
-def test_execution_context_state_operations():
-    context = ExecutionContext(test_id="state-test")
-
-    context.set_state("counter", 10)
-    assert context.get_state("counter") == 10
-
-    context.update_state({"name": "Agent", "active": True})
-
-    assert context.get_state("name") == "Agent"
-    assert context.get_state("active") is True
-
-
-def test_execution_context_finish():
-    context = ExecutionContext(test_id="finish-test")
-
-    context.initialize()
-    context.start()
-    context.begin_verification()
-    context.finish(status=RunStatus.PASSED)
-
-    assert context.status == RunStatus.PASSED
-    assert context.lifecycle.terminal is True
-    assert context.finished_monotonic is not None
-
-
-def test_execution_context_child_relationship():
-    parent = ExecutionContext(test_id="parent")
-    child = parent.create_child(test_id="child")
-
-    assert child.parent is parent
-    assert child in parent.children
-
-
-# ============================================================
-# 3. Tool registry and interceptor
-# ============================================================
-
-def test_tool_registry_register_and_lookup():
-    registry = make_registry()
-
-    assert registry.exists("add")
-    assert registry.count() == 1
-    assert registry.get("add").name == "add"
-
-
-def test_tool_registry_rejects_duplicate_registration():
-    registry = make_registry()
-
-    with pytest.raises(ConfigurationError):
-        registry.register(
-            name="add",
-            handler=lambda: None,
-            input_schema={"type": "object"},
-        )
-
-
-def test_tool_registry_unregister():
-    registry = make_registry()
-    registry.unregister("add")
-
-    assert not registry.exists("add")
-
-    with pytest.raises(UnknownToolError):
-        registry.get("add")
-
-
-def test_tool_interceptor_successful_execution():
-    interceptor = ToolInterceptor(make_registry())
-
-    result = interceptor.execute(make_request())
-
-    assert result.success is True
-    assert result.output == {"result": 5}
-    assert result.handler_started is True
-
-
-def test_tool_interceptor_rejects_unknown_tool():
-    interceptor = ToolInterceptor(make_registry())
-
-    result = interceptor.execute(
-        make_request("missing", {})
-    )
-
-    assert result.success is False
-    assert result.handler_started is False
-
-
-def test_tool_interceptor_rejects_invalid_arguments():
-    interceptor = ToolInterceptor(make_registry())
-
-    result = interceptor.execute(
-        make_request("add", {"a": "wrong", "b": 3})
-    )
-
-    assert result.success is False
-    assert result.handler_started is False
-
-
-def test_tool_interceptor_tracks_handler_failure():
-    registry = ToolRegistry()
-
-    def failing_handler():
-        raise RuntimeError("handler failed")
-
-    registry.register(
-        name="fail",
-        handler=failing_handler,
-        input_schema={"type": "object"},
-    )
-
-    interceptor = ToolInterceptor(registry)
-    result = interceptor.execute(
-        make_request("fail", {})
-    )
-
-    assert result.success is False
-    assert result.handler_started is True
-    assert result.execution_may_have_committed is True
-
-
-# ============================================================
-# 4. Policy engine
-# ============================================================
-
-def test_policy_engine_default_deny():
-    engine = PolicyEngine()
-
-    decision = engine.evaluate(
-        tool_name="transfer",
-        arguments={"amount": 100},
-    )
-
-    assert decision.allowed is False
-    assert decision.effect == "deny"
-
-
-def test_policy_engine_explicit_allow():
-    engine = PolicyEngine()
-
-    engine.add_rule(
-        PolicyRule(
-            rule_id="allow-transfer",
-            name="Allow transfer",
-            effect="allow",
-            tool_names=("transfer",),
-        )
-    )
-
-    decision = engine.evaluate(
-        tool_name="transfer",
-        arguments={"amount": 100},
-    )
-
-    assert decision.allowed is True
-    assert decision.effect == "allow"
-
-
-def test_policy_engine_explicit_deny_takes_precedence():
-    engine = PolicyEngine()
-
-    engine.add_rule(
-        PolicyRule(
-            rule_id="allow-transfer",
-            name="Allow transfer",
-            effect="allow",
-            tool_names=("transfer",),
-        )
-    )
-
-    engine.add_rule(
-        PolicyRule(
-            rule_id="deny-transfer",
-            name="Deny transfer",
-            effect="deny",
-            tool_names=("transfer",),
-        )
-    )
-
-    decision = engine.evaluate(
-        tool_name="transfer",
-        arguments={"amount": 100},
-    )
-
-    assert decision.allowed is False
-    assert decision.effect == "deny"
-
-
-def test_policy_middleware_blocks_disallowed_tool():
-    registry = ToolRegistry()
-    registry.register(
-        name="dangerous",
-        handler=lambda: {"executed": True},
-        input_schema={"type": "object"},
-    )
-
-    engine = PolicyEngine()
-    middleware = PolicyMiddleware(engine)
-
-    interceptor = ToolInterceptor(
-        registry,
-        middleware=[middleware],
-    )
-
-    result = interceptor.execute(
-        make_request("dangerous", {})
-    )
-
-    assert result.success is False
-    assert result.handler_started is False
-
-
-# ============================================================
-# 5. Assertion engine
-# ============================================================
-
-def test_assertion_engine_passes_matching_assertion():
-    engine = AssertionEngine()
-
-    engine.add(
-        AssertionDefinition(
-            assertion_id="output-check",
-            name="Check output",
-            source="output",
-            path="result",
-            operator="eq",
-            expected=5,
-        )
-    )
-
-    report = engine.run({"output": {"result": 5}})
-
-    assert report.success is True
-
-
-def test_assertion_engine_fails_mismatching_assertion():
-    engine = AssertionEngine()
-
-    engine.add(
-        AssertionDefinition(
-            assertion_id="output-check",
-            name="Check output",
-            source="output",
-            path="result",
-            operator="eq",
-            expected=10,
-        )
-    )
-
-    report = engine.run({"output": {"result": 5}})
-
-    assert report.success is False
-
-
-def test_assertion_engine_checks_missing_path():
-    engine = AssertionEngine()
-
-    engine.add(
-        AssertionDefinition(
-            assertion_id="missing-check",
-            name="Check missing field",
-            source="output",
-            path="missing",
-            operator="not_exists",
-        )
-    )
-
-    report = engine.run({"output": {"result": 5}})
-
-    assert report.success is True
-
-
-# ============================================================
-# 6. Chaos engine
-# ============================================================
-
-def test_chaos_engine_registers_fault_rule():
-    engine = ChaosEngine(enabled=True)
-
-    rule = ChaosFaultRule(
-        rule_id="fault-1",
-        name="Test failure",
-        fault_type="exception",
-        probability=1.0,
-    )
-
-    engine.add_rule(rule)
-
-    assert len(engine.rules()) == 1
-
-
-def test_chaos_engine_can_be_disabled():
-    engine = ChaosEngine(enabled=False)
-
-    engine.add_rule(
-        ChaosFaultRule(
-            rule_id="fault-1",
-            name="Test failure",
-            fault_type="exception",
-            probability=1.0,
-        )
-    )
-
-    decision = engine.evaluate(
-        tool_name="add",
-        call_id="call-1",
-    )
-
-    assert decision.triggered is False
-
-
-# ============================================================
-# 7. Retry executor
-# ============================================================
-
-def test_retry_executor_succeeds_without_retry():
-    executor = RetryExecutor(
-        RetryPolicy(max_attempts=3)
-    )
-
-    result = executor.execute(
-        lambda: {"ok": True}
-    )
-
-    assert result.success is True
-    assert result.attempts == 1
-
-
-def test_retry_executor_retries_transient_failure():
-    calls = {"count": 0}
-
-    def operation():
-        calls["count"] += 1
-
-        if calls["count"] < 3:
-            raise RuntimeError("temporary failure")
-
-        return "success"
-
-    executor = RetryExecutor(
-        RetryPolicy(
-            max_attempts=3,
-            initial_delay_seconds=0,
-            max_delay_seconds=0,
-        )
-    )
-
-    result = executor.execute(operation)
-
-    assert result.success is True
-    assert result.attempts == 3
-    assert calls["count"] == 3
-
-
-def test_retry_policy_rejects_zero_attempts():
-    with pytest.raises(ConfigurationError):
-        RetryPolicy(max_attempts=0)
-
-
-# ============================================================
-# 8. Idempotency store
-# ============================================================
-
-def test_idempotency_store_executes_once_and_replays():
-    store = IdempotencyStore()
-    calls = {"count": 0}
-
-    def operation():
-        calls["count"] += 1
-        return {"order": "A-100"}
-
-    first = store.execute_once(
-        "key-1",
-        {"amount": 100},
-        operation,
-    )
-
-    second = store.execute_once(
-        "key-1",
-        {"amount": 100},
-        operation,
-    )
-
-    assert first.replayed is False
-    assert second.replayed is True
-    assert second.output == {"order": "A-100"}
-    assert calls["count"] == 1
-
-
-def test_idempotency_store_rejects_key_argument_conflict():
-    store = IdempotencyStore()
-
-    store.execute_once(
-        "key-1",
-        {"amount": 100},
-        lambda: {"ok": True},
-    )
-
-    with pytest.raises(IdempotencyConflict):
-        store.execute_once(
-            "key-1",
-            {"amount": 200},
-            lambda: {"ok": True},
-        )
-
-
-def test_idempotency_store_blocks_uncertain_replay():
-    store = IdempotencyStore()
-
-    class UncertainError(RuntimeError):
-        execution_may_have_committed = True
-
-    def operation():
-        raise UncertainError("commit status unknown")
-
-    with pytest.raises(IdempotencyUncertain):
-        store.execute_once(
-            "uncertain-key",
-            {"action": "transfer"},
-            operation,
-        )
-
-    with pytest.raises(IdempotencyUncertain):
-        store.execute_once(
-            "uncertain-key",
-            {"action": "transfer"},
-            lambda: {"should": "not run"},
-        )
-
-
-# ============================================================
-# 9. Recovery verifier
-# ============================================================
-
-def test_recovery_verifier_passes_required_check():
-    verifier = RecoveryVerifier()
-
-    verifier.add_check(
-        RecoveryCheck(
-            check_id="database-healthy",
-            name="Database healthy",
-            predicate=lambda snapshot: (
-                snapshot.get("database") == "healthy"
-            ),
-        )
-    )
-
-    report = verifier.run(
-        {"database": "healthy"}
-    )
-
-    assert report.success is True
-
-
-def test_recovery_verifier_fails_required_check():
-    verifier = RecoveryVerifier()
-
-    verifier.add_check(
-        RecoveryCheck(
-            check_id="database-healthy",
-            name="Database healthy",
-            predicate=lambda snapshot: (
-                snapshot.get("database") == "healthy"
-            ),
-        )
-    )
-
-    report = verifier.run(
-        {"database": "down"}
-    )
-
-    assert report.success is False
-
-
-# ============================================================
-# 10. Resilient execution
-# ============================================================
-
-def test_resilient_executor_success():
-    interceptor = ToolInterceptor(make_registry())
-    executor = ResilientToolExecutor(interceptor)
-
-    report = executor.execute(
-        make_request()
-    )
-
-    assert report.success is True
-    assert report.output == {"result": 5}
-    assert report.attempts == 1
-
-
-def test_resilient_executor_idempotency_replay():
-    registry = ToolRegistry()
-    calls = {"count": 0}
-
-    def handler():
-        calls["count"] += 1
-        return {"value": calls["count"]}
-
-    registry.register(
-        name="count",
-        handler=handler,
-        input_schema={"type": "object"},
-    )
-
-    executor = ResilientToolExecutor(
-        ToolInterceptor(registry)
-    )
-
-    first = executor.execute(
-        make_request("count", {}),
-        idempotency_key="stable-key",
-    )
-
-    second = executor.execute(
-        make_request("count", {}),
-        idempotency_key="stable-key",
-    )
-
-    assert first.success is True
-    assert second.success is True
-    assert second.idempotency_replayed is True
-    assert calls["count"] == 1
-
-
-# ============================================================
-# 11. Timeout executor
-# ============================================================
-
-def test_timeout_executor_returns_normal_result():
-    class SuccessfulExecutor:
-        def execute(self, request):
-            return {"success": True, "output": "done"}
-
-    executor = ExecutionTimeoutExecutor(
-        SuccessfulExecutor(),
-        timeout_seconds=1,
-    )
-
-    result = executor.execute(
-        make_request()
-    )
-
-    assert result == {"success": True, "output": "done"}
-
-
-def test_timeout_executor_reports_uncertain_timeout():
-    class SlowExecutor:
-        def execute(self, request):
-            time.sleep(0.2)
-            return {"success": True}
-
-    executor = ExecutionTimeoutExecutor(
-        SlowExecutor(),
-        timeout_seconds=0.02,
-    )
-
-    result = executor.execute(
-        make_request()
-    )
-
-    assert result.timed_out is True
-    assert result.uncertain is True
-    assert result.execution_may_have_committed is True
-
-
-def test_timeout_executor_rejects_invalid_timeout():
-    class SimpleExecutor:
-        def execute(self, request):
-            return {"success": True}
-
-    with pytest.raises(ValidationError):
-        ExecutionTimeoutExecutor(
-            SimpleExecutor(),
-            timeout_seconds=0,
-        )
-
-
-# ============================================================
-# 12. Concurrent execution
-# ============================================================
-
-def test_concurrent_runner_executes_multiple_requests():
-    registry = make_registry()
-    interceptor = ToolInterceptor(registry)
-    resilient = ResilientToolExecutor(interceptor)
-
-    runner = ConcurrentExecutionRunner(
-        resilient,
-        max_workers=3,
-    )
-
-    requests = [
-        make_request(arguments={"a": 1, "b": 2}),
-        make_request(arguments={"a": 3, "b": 4}),
-        make_request(arguments={"a": 5, "b": 6}),
-    ]
-
-    report = runner.run(requests)
-
-    assert report.request_count == 3
-    assert report.success_count == 3
-    assert report.failure_count == 0
-
-
-def test_concurrent_runner_rejects_empty_requests():
-    registry = make_registry()
-    resilient = ResilientToolExecutor(
-        ToolInterceptor(registry)
-    )
-
-    runner = ConcurrentExecutionRunner(resilient)
-
-    with pytest.raises(ValidationError):
-        runner.run([])
-
-
-def test_concurrent_stress_runner_runs_multiple_rounds():
-    registry = make_registry()
-    resilient = ResilientToolExecutor(
-        ToolInterceptor(registry)
-    )
-
-    concurrent = ConcurrentExecutionRunner(
-        resilient,
-        max_workers=2,
-    )
-
-    stress = ConcurrentStressRunner(concurrent)
-
-    requests = [
-        make_request(arguments={"a": 1, "b": 2}),
-        make_request(arguments={"a": 3, "b": 4}),
-    ]
-
-    report = stress.run(
-        requests,
-        rounds=2,
-    )
-
-    assert report.rounds == 2
-    assert report.total_requests == 4
-    assert report.total_successes == 4
-
-
-# ============================================================
-# 13. Resource locking
-# ============================================================
-
-def test_resource_lock_manager_executes_operation():
-    manager = ResourceLockManager()
-
-    result = manager.run_with_locks(
-        resource_keys=[("account_id", "A-1")],
-        operation=lambda: "completed",
-    )
-
-    assert result == "completed"
-
-
-def test_resource_lock_manager_releases_locks_after_error():
-    manager = ResourceLockManager()
-
-    def failing_operation():
-        raise RuntimeError("failure")
-
-    with pytest.raises(RuntimeError):
-        manager.run_with_locks(
-            [("account_id", "A-1")],
-            failing_operation,
-        )
-
-    snapshot = manager.snapshot()
-
-    assert snapshot["active_resource_locks"] == 0
-
-
-def test_resource_locking_executor_supports_custom_resource_fields():
-    registry = make_registry()
-    interceptor = ToolInterceptor(registry)
-
-    executor = ResourceLockingExecutor(
-        interceptor,
-        resource_fields=("tenant_ref", "workspace_ref"),
-    )
-
-    request = make_request(
-        arguments={
-            "a": 1,
-            "b": 2,
-            "tenant_ref": "tenant-1",
-            "workspace_ref": "workspace-1",
-        }
-    )
-
-    keys = executor.get_resource_keys(request)
-
-    assert len(keys) == 2
-    assert {key[0] for key in keys} == {
-        "tenant_ref",
-        "workspace_ref",
-    }
-
-
-# ============================================================
-# 14. Tool concurrency limiter
-# ============================================================
-
-def test_tool_concurrency_limiter_executes_request():
-    registry = make_registry()
-    interceptor = ToolInterceptor(registry)
-
-    limiter = ToolConcurrencyLimiter(
-        interceptor,
-        max_concurrent_by_tool={"add": 2},
-    )
-
-    result = limiter.execute(make_request())
-
-    assert result.success is True
-    assert result.output == {"result": 5}
-
-
-def test_tool_concurrency_limiter_rejects_invalid_limit():
-    registry = make_registry()
-    interceptor = ToolInterceptor(registry)
-
-    with pytest.raises(ValidationError):
-        ToolConcurrencyLimiter(
-            interceptor,
-            max_concurrent_by_tool={"add": 0},
-        )
-
-
-# ============================================================
-# Critical integrity regression tests
-# ============================================================
-
-def test_idempotency_serialization_failure_is_uncertain():
-    store = IdempotencyStore()
-    calls = {"count": 0}
-
-    def operation():
-        calls["count"] += 1
-        return object()
-
-    with pytest.raises(IdempotencyUncertain):
-        store.execute_once(
-            "serialization-after-side-effect",
-            {"action": "charge"},
-            operation,
-        )
-
-    with pytest.raises(IdempotencyUncertain):
-        store.execute_once(
-            "serialization-after-side-effect",
-            {"action": "charge"},
-            operation,
-        )
-
-    assert calls["count"] == 1
-
-
-def test_chaos_max_triggers_is_atomic_under_concurrency():
-    engine = ChaosEngine(enabled=True)
-
-    engine.add_rule(
-        ChaosFaultRule(
-            rule_id="single-trigger",
-            name="Only one trigger",
-            fault_type="exception",
-            probability=1.0,
-            max_triggers=1,
-        )
-    )
-
-    results = []
-    result_lock = threading.Lock()
-
-    def evaluate(index):
-        result = engine.evaluate(
-            tool_name="charge",
-            call_id=f"parallel-{index}",
-            phase="before",
-        )
-
-        with result_lock:
-            results.append(result.triggered)
-
-    threads = [
-        threading.Thread(target=evaluate, args=(index,))
-        for index in range(30)
-    ]
-
-    for thread in threads:
-        thread.start()
-
-    for thread in threads:
-        thread.join()
-
-    assert sum(results) == 1
-
-
-def test_timeout_executor_preserves_original_exception():
-    class UncertainExecutionError(RuntimeError):
-        execution_may_have_committed = True
-        retryable = False
-        failure_phase = "post_execution"
-
-    error = UncertainExecutionError("commit outcome unknown")
-    executor = FakeExecutor(error=error)
-
-    timeout_executor = ExecutionTimeoutExecutor(
-        executor,
-        timeout_seconds=1,
-    )
-
-    with pytest.raises(UncertainExecutionError) as captured:
-        timeout_executor.execute(make_request())
-
-    assert captured.value.execution_may_have_committed is True
-    assert captured.value.retryable is False
-    assert captured.value.failure_phase == "post_execution"
-
-
-@pytest.mark.parametrize(
-    "kwargs",
-    [
-        {"max_attempts": True},
-        {"max_attempts": 1.5},
-        {"initial_delay_seconds": float("nan")},
-        {"initial_delay_seconds": float("inf")},
-        {"backoff_multiplier": float("nan")},
-        {"max_delay_seconds": float("inf")},
-        {"jitter_ratio": float("nan")},
-        {"jitter_ratio": 1.1},
-        {"retry_uncertain_operations": 1},
-    ],
-)
-def test_retry_policy_rejects_invalid_configuration(kwargs):
-    with pytest.raises(ConfigurationError):
-        RetryPolicy(**kwargs)
-
-
-def test_retry_policy_rejects_non_integer_attempt():
-    policy = RetryPolicy()
-
-    with pytest.raises(ValidationError):
-        policy.delay_for_attempt(1.5)
-
-
-def test_deadline_rejects_invalid_timeout():
-    from agent_integrity import Deadline
-
-    for value in (
-        True,
-        float("nan"),
-        float("inf"),
-        float("-inf"),
-    ):
-        with pytest.raises((TypeError, ValueError)):
-            Deadline(value)
-
-
-def test_engine_config_rejects_boolean_integer_limit():
-    from agent_integrity import EngineConfig
-
-    with pytest.raises(ValueError):
-        EngineConfig(max_tool_calls=True)
-
-
-
-# ============================================================
-# Additional resource, concurrency and validation regressions
-# ============================================================
-
-def test_resource_tracker_does_not_increment_over_limit():
-    from agent_integrity import (
-        ResourceLimits,
-        ResourceTracker,
-        ExecutionLimitExceeded,
-    )
-
-    tracker = ResourceTracker(
-        ResourceLimits(
-            max_tool_calls=1,
-            max_events=1,
-        )
-    )
-
-    assert tracker.record_tool_call() == 1
-
-    with pytest.raises(ExecutionLimitExceeded):
-        tracker.record_tool_call()
-
-    assert tracker.tool_calls == 1
-
-    assert tracker.record_event() == 1
-
-    with pytest.raises(ExecutionLimitExceeded):
-        tracker.record_event()
-
-    assert tracker.event_count == 1
-
-
-def test_resource_limits_reject_boolean_integer_values():
-    from agent_integrity import ResourceLimits
-
-    for field in (
-        "max_tool_calls",
-        "max_execution_depth",
-        "max_events",
-        "max_state_bytes",
-    ):
-        with pytest.raises(ValueError):
-            ResourceLimits(**{field: True})
-
-
-def test_tool_interceptor_rejects_boolean_max_calls():
-    from agent_integrity import ToolInterceptor, ToolRegistry
-
-    with pytest.raises(Exception):
-        ToolInterceptor(ToolRegistry(), max_calls=True)
-
-
-def test_tool_interceptor_does_not_increment_over_limit():
-    from agent_integrity import (
-        ToolInterceptor,
-        ToolRegistry,
-        ExecutionLimitExceeded,
-    )
-
-    registry = ToolRegistry()
-    registry.register(
-        name="simple",
-        handler=lambda: {"ok": True},
-        input_schema={"type": "object"},
-    )
-
-    interceptor = ToolInterceptor(registry, max_calls=1)
-
-    first = interceptor.execute(make_request("simple", {}))
-    assert first.success is True
-
-    second = interceptor.execute(make_request("simple", {}))
-    assert second.success is False
-
-    assert interceptor.snapshot()["total_calls"] == 1
-
-
-@pytest.mark.parametrize(
-    "kwargs",
-    [
-        {"probability": float("nan")},
-        {"probability": float("inf")},
-        {"probability": True},
-        {"delay_seconds": float("nan")},
-        {"delay_seconds": float("inf")},
-        {"max_triggers": True},
-        {"enabled": 1},
-        {"exception_message": 123},
-    ],
-)
-def test_chaos_rule_rejects_invalid_values(kwargs):
-    from agent_integrity import ChaosFaultRule
-
-    base = {
-        "rule_id": "validation-rule",
-        "name": "Validation rule",
-        "fault_type": "exception",
-    }
-    base.update(kwargs)
-
-    with pytest.raises(Exception):
-        ChaosFaultRule(**base)
-
-
-@pytest.mark.parametrize(
-    "kwargs",
-    [
-        {"max_delay_seconds": float("nan")},
-        {"max_delay_seconds": float("inf")},
-        {"max_delay_seconds": True},
-        {"max_events": True},
-        {"max_events": 1.5},
-        {"enabled": 1},
-    ],
-)
-def test_chaos_engine_rejects_invalid_configuration(kwargs):
-    from agent_integrity import ChaosEngine
-
-    with pytest.raises(Exception):
-        ChaosEngine(**kwargs)
-
-
-def test_resource_lock_manager_rejects_unhashable_resource_key():
-    from agent_integrity import ResourceLockManager
-
-    manager = ResourceLockManager()
-
-    with pytest.raises(Exception):
-        manager.run_with_locks(
-            resource_keys=[["unhashable"]],
-            operation=lambda: True,
-        )
-
-
-def test_concurrent_runner_tracks_all_configured_resource_fields():
-    from agent_integrity import ConcurrentExecutionRunner
-
-    class DummyExecutor:
-        def execute(self, **kwargs):
-            return {"success": True}
-
-    runner = ConcurrentExecutionRunner(
-        DummyExecutor(),
-        resource_key_fields=(
-            "tenant_ref",
-            "workspace_ref",
-        ),
-    )
-
-    request = make_request(
-        arguments={
-            "tenant_ref": "tenant-1",
-            "workspace_ref": "workspace-1",
-        }
-    )
-
-    identities = runner._resource_identity(
-        request,
-        runner.resource_key_fields,
-    )
-
-    assert len(identities) == 2
-    assert {item[0] for item in identities} == {
-        "tenant_ref",
-        "workspace_ref",
-    }
-
-
-def test_timeout_executor_rejects_excess_active_workers():
-    from agent_integrity import (
-        ExecutionTimeoutExecutor,
-        ExecutionLimitExceeded,
-    )
-
-    started = threading.Event()
-    release = threading.Event()
-
-    class BlockingExecutor:
-        def execute(self, request):
-            started.set()
-            release.wait(timeout=2)
-            return {"success": True}
-
-    executor = ExecutionTimeoutExecutor(
-        BlockingExecutor(),
-        timeout_seconds=0.05,
-        max_workers=1,
-        max_history=10,
-    )
-
-    try:
-        first = executor.execute(make_request())
-        assert first.timed_out is True
-        assert started.is_set()
-
-        with pytest.raises(ExecutionLimitExceeded):
-            executor.execute(make_request())
-
-    finally:
-        release.set()
-        time.sleep(0.1)
-
-
-def test_timeout_executor_rejects_invalid_capacity():
-    from agent_integrity import ExecutionTimeoutExecutor
-
-    class DummyExecutor:
-        def execute(self, request):
-            return {"success": True}
-
-    for field, value in (
-        ("max_workers", True),
-        ("max_workers", 0),
-        ("max_history", True),
-        ("max_history", 0),
-    ):
-        with pytest.raises(Exception):
-            ExecutionTimeoutExecutor(
-                DummyExecutor(),
-                timeout_seconds=1,
-                **{field: value},
-            )
-
-
-
-# PHASE 2: ADAPTER FOUNDATION TESTS
-
-# PHASE 2: ADAPTER FOUNDATION TESTS
-
-from agent_integrity import (
-    AgentAdapter,
-    AgentAdapterRegistry,
-    AgentAdapterRunner,
-    AgentEventCollector,
-    CallableAgentAdapter,
-)
-
-
-def test_adapter_registry_registers_and_resolves_adapter():
-    registry = AgentAdapterRegistry()
-    adapter = CallableAgentAdapter("custom")
-
-    registry.register(adapter)
-
-    assert registry.get("custom") is adapter
-    assert registry.names() == ("custom",)
-    assert registry.count() == 1
-
-
-def test_adapter_registry_rejects_duplicate_framework():
-    registry = AgentAdapterRegistry()
-    registry.register(CallableAgentAdapter("custom"))
-
-    with pytest.raises(ConfigurationError):
-        registry.register(CallableAgentAdapter("custom"))
-
-
-def test_adapter_registry_rejects_invalid_adapter():
-    registry = AgentAdapterRegistry()
-
-    with pytest.raises(ConfigurationError):
-        registry.register(object())
-
-
-def test_event_collector_captures_detached_tool_call():
-    collector = AgentEventCollector()
-    arguments = {"account_id": "A-1"}
-
-    event = collector.record_tool_call(
-        "lookup_account",
-        arguments,
-        output={"status": "active"},
-    )
-
-    arguments["account_id"] = "CHANGED"
-
-    assert len(collector) == 1
-    assert event.arguments["account_id"] == "A-1"
-    assert collector.to_list()[0]["tool_name"] == "lookup_account"
-
-
-def test_event_collector_enforces_capacity():
-    collector = AgentEventCollector(maximum_events=1)
-    collector.record_tool_call("first", {})
-
-    with pytest.raises(ExecutionLimitExceeded):
-        collector.record_tool_call("second", {})
-
-
-def test_callable_adapter_runner_returns_normalized_success():
-    adapter = CallableAgentAdapter("custom")
-    runner = AgentAdapterRunner()
-
-    result = runner.execute(
-        adapter,
-        lambda value: {"answer": value["question"]},
-        {"question": "hello"},
-    )
-
-    assert result.success is True
-    assert result.framework == "custom"
-    assert result.output == {"answer": "hello"}
-    assert result.error is None
-
-
-def test_callable_adapter_runner_captures_agent_failure():
-    def failing_agent(value):
-        raise RuntimeError("agent crashed")
-
-    result = AgentAdapterRunner().execute(
-        CallableAgentAdapter(),
-        failing_agent,
-        {"input": "test"},
-    )
-
-    assert result.success is False
-    assert result.output is None
-    assert "RuntimeError: agent crashed" == result.error
-
-
-def test_custom_adapter_can_emit_tool_events():
-    class RecordingAdapter(AgentAdapter):
-        def __init__(self):
-            super().__init__("recording")
-
-        def run(self, agent, input, *, context=None, events):
-            events.record_tool_call(
-                "search",
-                {"query": input},
-                output={"matches": 2},
-            )
-            return {"done": True}
-
-    result = AgentAdapterRunner().execute(
-        RecordingAdapter(),
-        object(),
-        "agent integrity",
-    )
-
-    assert result.success is True
-    assert len(result.tool_calls) == 1
-    assert result.tool_calls[0].tool_name == "search"
-    assert result.tool_calls[0].output == {"matches": 2}
-
-
-def test_adapter_runner_rejects_non_adapter():
-    with pytest.raises(ConfigurationError):
-        AgentAdapterRunner().execute(
-            object(),
-            object(),
-            {},
-        )
-
-
-
-def test_adapter_runner_preserves_tool_events_when_adapter_fails():
-    class FailingRecordingAdapter(AgentAdapter):
-        def __init__(self):
-            super().__init__("failing_recording")
-
-        def run(self, agent, input, *, context=None, events):
-            events.record_tool_call(
-                "write_record",
-                {"record_id": "R-1"},
-                output={"accepted": True},
-            )
-            raise RuntimeError("failure after tool call")
-
-    result = AgentAdapterRunner().execute(
-        FailingRecordingAdapter(),
-        object(),
-        {},
-    )
-
-    assert result.success is False
-    assert result.error == "RuntimeError: failure after tool call"
-    assert len(result.tool_calls) == 1
-    assert result.tool_calls[0].tool_name == "write_record"
-    assert result.tool_calls[0].output == {"accepted": True}
-
-
-def test_adapter_runner_passes_context_to_adapter():
-    class ContextAdapter(AgentAdapter):
-        def __init__(self):
-            super().__init__("context_adapter")
-
-        def run(self, agent, input, *, context=None, events):
-            return {
-                "input": input,
-                "tenant": context["tenant"],
-            }
-
-    result = AgentAdapterRunner().execute(
-        ContextAdapter(),
-        object(),
-        {"task": "inspect"},
-        context={"tenant": "tenant-1"},
-    )
-
-    assert result.success is True
-    assert result.output == {
-        "input": {"task": "inspect"},
-        "tenant": "tenant-1",
-    }
-
-
-def test_adapter_registry_supports_explicit_overwrite():
-    registry = AgentAdapterRegistry()
-    first = CallableAgentAdapter("custom")
-    second = CallableAgentAdapter("custom", version="2")
-
-    registry.register(first)
-    registry.register(second, overwrite=True)
-
-    assert registry.get("custom") is second
-    assert registry.count() == 1
-
-
-def test_adapter_registry_unregisters_adapter():
-    registry = AgentAdapterRegistry()
-    adapter = CallableAgentAdapter("custom")
-    registry.register(adapter)
-
-    removed = registry.unregister("custom")
-
-    assert removed is adapter
-    assert registry.count() == 0
-
-    with pytest.raises(ConfigurationError):
-        registry.get("custom")
-
-
-def test_event_collector_collects_concurrent_tool_calls():
-    import threading
-
-    collector = AgentEventCollector()
-    worker_count = 20
-
-    threads = [
-        threading.Thread(
-            target=collector.record_tool_call,
-            args=(f"tool_{index}", {"index": index}),
-        )
-        for index in range(worker_count)
-    ]
-
-    for thread in threads:
-        thread.start()
-
-    for thread in threads:
-        thread.join()
-
-    events = collector.snapshot()
-
-    assert len(events) == worker_count
-    assert {event.arguments["index"] for event in events} == set(
-        range(worker_count)
-    )
-
-def test_adapter_runner_rejects_unserializable_input():
-    calls = []
-
-    def agent(value):
-        calls.append(value)
-        return {"ok": True}
-
-    result = AgentAdapterRunner().execute(
-        CallableAgentAdapter(),
-        agent,
-        object(),
-    )
-
-    assert result.success is False
-    assert result.output is None
-    assert result.error is not None
-    assert calls == []
-
-
-def test_adapter_runner_converts_unserializable_output_to_failure():
-    result = AgentAdapterRunner().execute(
-        CallableAgentAdapter(),
-        lambda value: object(),
-        {"task": "inspect"},
-    )
-
-    assert result.success is False
-    assert result.output is None
-    assert result.error is not None
-
-
-def test_adapter_runner_detaches_metadata_from_caller():
-    metadata = {
-        "tenant": "tenant-1",
-        "details": {"labels": ["production"]},
-    }
-
-    result = AgentAdapterRunner().execute(
-        CallableAgentAdapter(),
-        lambda value: {"ok": True},
-        {"task": "inspect"},
-        metadata=metadata,
-    )
-
-    metadata["details"]["labels"].append("mutated")
-
-    assert result.success is True
-    assert result.metadata == {
-        "tenant": "tenant-1",
-        "details": {"labels": ["production"]},
-    }
-
-
-def test_tool_call_recorder_captures_successful_calls():
-    from agent_integrity import AgentEventCollector, AgentToolCallRecorder
-
-    collector = AgentEventCollector()
-    recorder = AgentToolCallRecorder(collector)
-
-    result = recorder.invoke(
-        "create_record",
-        {"record_id": "R-1"},
-        lambda record_id: {"created": record_id},
-        call_id="call_1",
-        metadata={"source": "test"},
-    )
-
-    assert result == {"created": "R-1"}
-
-    events = collector.snapshot()
-    assert len(events) == 1
-
-    event = events[0]
-    assert event.tool_name == "create_record"
-    assert event.arguments == {"record_id": "R-1"}
-    assert event.call_id == "call_1"
-    assert event.output == {"created": "R-1"}
-    assert event.error is None
-    assert event.started_at is not None
-    assert event.finished_at is not None
-    assert event.metadata == {"source": "test"}
-
-
-def test_tool_call_recorder_captures_failure_and_reraises():
-    from agent_integrity import AgentEventCollector, AgentToolCallRecorder
-
-    collector = AgentEventCollector()
-    recorder = AgentToolCallRecorder(collector)
-
-    def failing_tool(value):
-        raise RuntimeError("tool execution failed")
-
-    with pytest.raises(RuntimeError, match="tool execution failed"):
-        recorder.invoke(
-            "unstable_tool",
-            {"value": 10},
-            failing_tool,
-        )
-
-    events = collector.snapshot()
-    assert len(events) == 1
-    assert events[0].tool_name == "unstable_tool"
-    assert events[0].error == "RuntimeError: tool execution failed"
-    assert events[0].output is None
-    assert events[0].finished_at is not None
-
-
-def test_tool_call_recorder_rejects_invalid_arguments_before_execution():
-    from agent_integrity import AgentEventCollector, AgentToolCallRecorder
-
-    collector = AgentEventCollector()
-    recorder = AgentToolCallRecorder(collector)
-    calls = []
-
-    def tool(**kwargs):
-        calls.append(kwargs)
-        return {"ok": True}
-
-    with pytest.raises(ValidationError):
-        recorder.invoke(
-            "safe_tool",
-            ["not", "a", "mapping"],
-            tool,
-        )
-
-    assert calls == []
-    assert len(collector) == 0
-
-
-def test_tool_recorder_rejects_full_collector_before_tool_execution():
-    from agent_integrity import AgentEventCollector, AgentToolCallRecorder
-
-    collector = AgentEventCollector(maximum_events=1)
-    collector.record_tool_call("existing_tool", {})
-
-    recorder = AgentToolCallRecorder(collector)
-    calls = []
-
-    def tool():
-        calls.append(True)
-        return {"ok": True}
-
-    with pytest.raises(ExecutionLimitExceeded):
-        recorder.invoke("new_tool", {}, tool)
-
-    assert calls == []
-    assert len(collector) == 1
-
-
-def test_tool_recorder_reserves_capacity_for_concurrent_calls():
-    from agent_integrity import AgentEventCollector, AgentToolCallRecorder
-
-    collector = AgentEventCollector(maximum_events=1)
-    recorder = AgentToolCallRecorder(collector)
-
-    started = threading.Event()
-    release = threading.Event()
-    first_errors = []
-    second_calls = []
-
-    def blocking_tool():
-        started.set()
-        if not release.wait(timeout=5):
-            raise RuntimeError("Test synchronization timed out")
-        return {"completed": True}
-
-    def first_worker():
-        try:
-            recorder.invoke("first_tool", {}, blocking_tool)
-        except Exception as exc:
-            first_errors.append(exc)
-
-    worker = threading.Thread(target=first_worker)
-    worker.start()
-
-    try:
-        assert started.wait(timeout=5)
-
-        with pytest.raises(ExecutionLimitExceeded):
-            recorder.invoke(
-                "second_tool",
-                {},
-                lambda: second_calls.append(True),
-            )
-
-        assert second_calls == []
-    finally:
-        release.set()
-        worker.join(timeout=5)
-
-    assert not worker.is_alive()
-    assert first_errors == []
-    assert len(collector) == 1
-
-
-def test_openai_agents_adapter_captures_tool_events(monkeypatch):
-    import asyncio
-    import sys
-    import types
-
-    from agent_integrity import (
-        AgentEventCollector,
-        OpenAIAgentsAdapter,
-    )
-
-    class FakeRunHooks:
-        pass
-
-    class FakeRunner:
-        @staticmethod
-        def run_sync(agent, input, *, context=None, hooks=None,
-                     max_turns=None, run_config=None):
-            tool_context = types.SimpleNamespace(
-                tool_call_id="call_123",
-                tool_name="lookup_record",
-                tool_arguments={"record_id": "R-1"},
-            )
-            tool = types.SimpleNamespace(name="lookup_record")
-
-            asyncio.run(
-                hooks.on_tool_start(
-                    tool_context,
-                    agent,
-                    tool,
-                )
-            )
-
-            asyncio.run(
-                hooks.on_tool_end(
-                    tool_context,
-                    agent,
-                    tool,
-                    {"found": True},
-                )
-            )
-
-            return types.SimpleNamespace(
-                final_output={"answer": "record found"}
-            )
-
-    fake_agents = types.ModuleType("agents")
-    fake_agents.Runner = FakeRunner
-    fake_agents.RunHooks = FakeRunHooks
-    monkeypatch.setitem(sys.modules, "agents", fake_agents)
-
-    adapter = OpenAIAgentsAdapter(max_turns=5)
-    collector = AgentEventCollector()
-
-    result = adapter.run(
-        object(),
-        "Find record R-1",
-        context={"tenant": "tenant-1"},
-        events=collector,
-    )
-
-    assert result == {"answer": "record found"}
-
-    events = collector.snapshot()
-    assert len(events) == 1
-    assert events[0].tool_name == "lookup_record"
-    assert events[0].arguments == {"record_id": "R-1"}
-    assert events[0].call_id == "call_123"
-    assert events[0].output == {"found": True}
-    assert events[0].metadata["source"] == "openai_agents"
-
-
-def test_openai_agents_adapter_forwards_context_and_configuration(
-    monkeypatch,
-):
-    import sys
-    import types
-
-    from agent_integrity import (
-        AgentEventCollector,
-        OpenAIAgentsAdapter,
-    )
-
-    expected_context = {"tenant": "tenant-42"}
-    captured = {}
-
-    class FakeRunHooks:
-        pass
-
-    class FakeRunner:
-        @staticmethod
-        def run_sync(agent, input, **kwargs):
-            captured["agent"] = agent
-            captured["input"] = input
-            captured.update(kwargs)
-
-            return types.SimpleNamespace(final_output="completed")
-
-    fake_agents = types.ModuleType("agents")
-    fake_agents.Runner = FakeRunner
-    fake_agents.RunHooks = FakeRunHooks
-    monkeypatch.setitem(sys.modules, "agents", fake_agents)
-
-    adapter = OpenAIAgentsAdapter(
-        max_turns=7,
-        run_config={"tracing_disabled": True},
-    )
-
-    agent = object()
-    result = adapter.run(
-        agent,
-        "test input",
-        context=expected_context,
-        events=AgentEventCollector(),
-    )
-
-    assert result == "completed"
-    assert captured["agent"] is agent
-    assert captured["input"] == "test input"
-    assert captured["context"] is expected_context
-    assert captured["max_turns"] == 7
-    assert captured["run_config"] == {"tracing_disabled": True}
-
-
-def test_openai_agents_adapter_reports_missing_optional_dependency(
-    monkeypatch,
-):
-    import sys
-
-    from agent_integrity import OpenAIAgentsAdapter
-
-    monkeypatch.setitem(sys.modules, "agents", None)
-
-    with pytest.raises(ConfigurationError, match="optional"):
-        OpenAIAgentsAdapter()
+from agent_integrity import AgentAdapter, AgentAdapterRegistry, AgentAdapterRunner, AgentEventCollector, CallableAgentAdapter
 
 from agent_integrity import OpenAIAgentsAdapter
 
+import pytest
+
+from agent_integrity import ActionIntegrityGuard, ActionRequest, ApprovalManager, ApprovalRequired, ApprovalError, PolicyAuditLog, PolicyDenied, ActionPolicyEngine, ActionPolicyEvaluationError, ActionPolicyRule, Principal
+
+import pytest
+
+from agent_integrity import ConcurrencyConflictError, DuplicateRecordError, IdempotencyConflictError, RecordNotFoundError, ResourceDefinition, ResourceNotFoundError, SandboxError, SandboxValidationError, StatefulSandbox
+
+
+# COMBINED TEST SUITE
+
+
+
+
+
+# ============================================================
+# Shared test helpers
+# ============================================================
+
+def make_registry():
+    registry = ToolRegistry()
+    registry.register(
+        name="add",
+        description="Add two numbers",
+        handler=lambda a, b: {"result": a + b},
+        input_schema={
+            "type": "object",
+            "properties": {
+                "a": {"type": "number"},
+                "b": {"type": "number"},
+            },
+            "required": ["a", "b"],
+            "additionalProperties": False,
+        },
+    )
+    return registry
+
+
+def make_request(tool_name="add", arguments=None, **kwargs):
+    return ToolCallRequest(
+        tool_name=tool_name,
+        arguments=(
+            {"a": 2, "b": 3}
+            if arguments is None
+            else arguments
+        ),
+        **kwargs,
+    )
+
+
+class FakeExecutor:
+    def __init__(self, result=None, error=None):
+        self.result = result
+        self.error = error
+        self.calls = 0
+
+    def execute(self, request, *args, **kwargs):
+        self.calls += 1
+        if self.error:
+            raise self.error
+        return self.result
+
+
+# ============================================================
+# 1. Serialization and utility tests
+# ============================================================
+
+def test_normalize_json_detaches_nested_data():
+    original = {"user": {"name": "Kamran"}, "items": [1, 2]}
+    normalized = normalize_json(original)
+
+    normalized["user"]["name"] = "Changed"
+    normalized["items"].append(3)
+
+    assert original["user"]["name"] == "Kamran"
+    assert original["items"] == [1, 2]
+
+
+def test_normalize_json_rejects_unsupported_object():
+    with pytest.raises((SerializationError, TypeError)):
+        normalize_json({"bad": object()})
+
+
+def test_normalize_json_rejects_circular_reference():
+    value = {}
+    value["self"] = value
+
+    with pytest.raises((SerializationError, ValueError)):
+        normalize_json(value)
+
+
+def test_canonical_json_is_deterministic():
+    first = {"b": 2, "a": 1}
+    second = {"a": 1, "b": 2}
+
+    assert canonical_json(first) == canonical_json(second)
+
+
+def test_json_fingerprint_is_deterministic():
+    assert json_fingerprint({"a": 1}) == json_fingerprint({"a": 1})
+    assert json_fingerprint({"a": 1}) != json_fingerprint({"a": 2})
+
+
+def test_sha256_accepts_string_and_bytes():
+    assert sha256("agent-integrity") == sha256(b"agent-integrity")
+
+
+def test_validate_tool_arguments_requires_dictionary():
+    with pytest.raises(InvalidArgumentsError):
+        validate_tool_arguments(["not", "a", "dict"])
+
+
+def test_schema_validator_rejects_wrong_type():
+    with pytest.raises(ValidationError):
+        ToolSchemaValidator.validate(
+            {"age": "twenty"},
+            {
+                "type": "object",
+                "properties": {
+                    "age": {"type": "integer"},
+                },
+                "required": ["age"],
+            },
+        )
+
+
+# ============================================================
+# 2. Execution context and lifecycle
+# ============================================================
+
+def test_execution_context_initialization_and_start():
+    context = ExecutionContext(test_id="context-test")
+
+    assert context.status.value in ("created", "pending")
+
+    context.initialize()
+    context.start()
+
+    assert context.status.value == "running"
+
+
+def test_execution_context_state_operations():
+    context = ExecutionContext(test_id="state-test")
+
+    context.set_state("counter", 10)
+    assert context.get_state("counter") == 10
+
+    context.update_state({"name": "Agent", "active": True})
+
+    assert context.get_state("name") == "Agent"
+    assert context.get_state("active") is True
+
+
+def test_execution_context_finish():
+    context = ExecutionContext(test_id="finish-test")
+
+    context.initialize()
+    context.start()
+    context.begin_verification()
+    context.finish(status=RunStatus.PASSED)
+
+    assert context.status == RunStatus.PASSED
+    assert context.lifecycle.terminal is True
+    assert context.finished_monotonic is not None
+
+
+def test_execution_context_child_relationship():
+    parent = ExecutionContext(test_id="parent")
+    child = parent.create_child(test_id="child")
+
+    assert child.parent is parent
+    assert child in parent.children
+
+
+# ============================================================
+# 3. Tool registry and interceptor
+# ============================================================
+
+def test_tool_registry_register_and_lookup():
+    registry = make_registry()
+
+    assert registry.exists("add")
+    assert registry.count() == 1
+    assert registry.get("add").name == "add"
+
+
+def test_tool_registry_rejects_duplicate_registration():
+    registry = make_registry()
+
+    with pytest.raises(ConfigurationError):
+        registry.register(
+            name="add",
+            handler=lambda: None,
+            input_schema={"type": "object"},
+        )
+
+
+def test_tool_registry_unregister():
+    registry = make_registry()
+    registry.unregister("add")
+
+    assert not registry.exists("add")
+
+    with pytest.raises(UnknownToolError):
+        registry.get("add")
+
+
+def test_tool_interceptor_successful_execution():
+    interceptor = ToolInterceptor(make_registry())
+
+    result = interceptor.execute(make_request())
+
+    assert result.success is True
+    assert result.output == {"result": 5}
+    assert result.handler_started is True
+
+
+def test_tool_interceptor_rejects_unknown_tool():
+    interceptor = ToolInterceptor(make_registry())
+
+    result = interceptor.execute(
+        make_request("missing", {})
+    )
+
+    assert result.success is False
+    assert result.handler_started is False
+
+
+def test_tool_interceptor_rejects_invalid_arguments():
+    interceptor = ToolInterceptor(make_registry())
+
+    result = interceptor.execute(
+        make_request("add", {"a": "wrong", "b": 3})
+    )
+
+    assert result.success is False
+    assert result.handler_started is False
+
+
+def test_tool_interceptor_tracks_handler_failure():
+    registry = ToolRegistry()
+
+    def failing_handler():
+        raise RuntimeError("handler failed")
+
+    registry.register(
+        name="fail",
+        handler=failing_handler,
+        input_schema={"type": "object"},
+    )
+
+    interceptor = ToolInterceptor(registry)
+    result = interceptor.execute(
+        make_request("fail", {})
+    )
+
+    assert result.success is False
+    assert result.handler_started is True
+    assert result.execution_may_have_committed is True
+
+
+# ============================================================
+# 4. Policy engine
+# ============================================================
+
+def test_policy_engine_default_deny():
+    engine = PolicyEngine()
+
+    decision = engine.evaluate(
+        tool_name="transfer",
+        arguments={"amount": 100},
+    )
+
+    assert decision.allowed is False
+    assert decision.effect == "deny"
+
+
+def test_policy_engine_explicit_allow():
+    engine = PolicyEngine()
+
+    engine.add_rule(
+        PolicyRule(
+            rule_id="allow-transfer",
+            name="Allow transfer",
+            effect="allow",
+            tool_names=("transfer",),
+        )
+    )
+
+    decision = engine.evaluate(
+        tool_name="transfer",
+        arguments={"amount": 100},
+    )
+
+    assert decision.allowed is True
+    assert decision.effect == "allow"
+
+
+def test_policy_engine_explicit_deny_takes_precedence():
+    engine = PolicyEngine()
+
+    engine.add_rule(
+        PolicyRule(
+            rule_id="allow-transfer",
+            name="Allow transfer",
+            effect="allow",
+            tool_names=("transfer",),
+        )
+    )
+
+    engine.add_rule(
+        PolicyRule(
+            rule_id="deny-transfer",
+            name="Deny transfer",
+            effect="deny",
+            tool_names=("transfer",),
+        )
+    )
+
+    decision = engine.evaluate(
+        tool_name="transfer",
+        arguments={"amount": 100},
+    )
+
+    assert decision.allowed is False
+    assert decision.effect == "deny"
+
+
+def test_policy_middleware_blocks_disallowed_tool():
+    registry = ToolRegistry()
+    registry.register(
+        name="dangerous",
+        handler=lambda: {"executed": True},
+        input_schema={"type": "object"},
+    )
+
+    engine = PolicyEngine()
+    middleware = PolicyMiddleware(engine)
+
+    interceptor = ToolInterceptor(
+        registry,
+        middleware=[middleware],
+    )
+
+    result = interceptor.execute(
+        make_request("dangerous", {})
+    )
+
+    assert result.success is False
+    assert result.handler_started is False
+
+
+# ============================================================
+# 5. Assertion engine
+# ============================================================
+
+def test_assertion_engine_passes_matching_assertion():
+    engine = AssertionEngine()
+
+    engine.add(
+        AssertionDefinition(
+            assertion_id="output-check",
+            name="Check output",
+            source="output",
+            path="result",
+            operator="eq",
+            expected=5,
+        )
+    )
+
+    report = engine.run({"output": {"result": 5}})
+
+    assert report.success is True
+
+
+def test_assertion_engine_fails_mismatching_assertion():
+    engine = AssertionEngine()
+
+    engine.add(
+        AssertionDefinition(
+            assertion_id="output-check",
+            name="Check output",
+            source="output",
+            path="result",
+            operator="eq",
+            expected=10,
+        )
+    )
+
+    report = engine.run({"output": {"result": 5}})
+
+    assert report.success is False
+
+
+def test_assertion_engine_checks_missing_path():
+    engine = AssertionEngine()
+
+    engine.add(
+        AssertionDefinition(
+            assertion_id="missing-check",
+            name="Check missing field",
+            source="output",
+            path="missing",
+            operator="not_exists",
+        )
+    )
+
+    report = engine.run({"output": {"result": 5}})
+
+    assert report.success is True
+
+
+# ============================================================
+# 6. Chaos engine
+# ============================================================
+
+def test_chaos_engine_registers_fault_rule():
+    engine = ChaosEngine(enabled=True)
+
+    rule = ChaosFaultRule(
+        rule_id="fault-1",
+        name="Test failure",
+        fault_type="exception",
+        probability=1.0,
+    )
+
+    engine.add_rule(rule)
+
+    assert len(engine.rules()) == 1
+
+
+def test_chaos_engine_can_be_disabled():
+    engine = ChaosEngine(enabled=False)
+
+    engine.add_rule(
+        ChaosFaultRule(
+            rule_id="fault-1",
+            name="Test failure",
+            fault_type="exception",
+            probability=1.0,
+        )
+    )
+
+    decision = engine.evaluate(
+        tool_name="add",
+        call_id="call-1",
+    )
+
+    assert decision.triggered is False
+
+
+# ============================================================
+# 7. Retry executor
+# ============================================================
+
+def test_retry_executor_succeeds_without_retry():
+    executor = RetryExecutor(
+        RetryPolicy(max_attempts=3)
+    )
+
+    result = executor.execute(
+        lambda: {"ok": True}
+    )
+
+    assert result.success is True
+    assert result.attempts == 1
+
+
+def test_retry_executor_retries_transient_failure():
+    calls = {"count": 0}
+
+    def operation():
+        calls["count"] += 1
+
+        if calls["count"] < 3:
+            raise RuntimeError("temporary failure")
+
+        return "success"
+
+    executor = RetryExecutor(
+        RetryPolicy(
+            max_attempts=3,
+            initial_delay_seconds=0,
+            max_delay_seconds=0,
+        )
+    )
+
+    result = executor.execute(operation)
+
+    assert result.success is True
+    assert result.attempts == 3
+    assert calls["count"] == 3
+
+
+def test_retry_policy_rejects_zero_attempts():
+    with pytest.raises(ConfigurationError):
+        RetryPolicy(max_attempts=0)
+
+
+# ============================================================
+# 8. Idempotency store
+# ============================================================
+
+def test_idempotency_store_executes_once_and_replays():
+    store = IdempotencyStore()
+    calls = {"count": 0}
+
+    def operation():
+        calls["count"] += 1
+        return {"order": "A-100"}
+
+    first = store.execute_once(
+        "key-1",
+        {"amount": 100},
+        operation,
+    )
+
+    second = store.execute_once(
+        "key-1",
+        {"amount": 100},
+        operation,
+    )
+
+    assert first.replayed is False
+    assert second.replayed is True
+    assert second.output == {"order": "A-100"}
+    assert calls["count"] == 1
+
+
+def test_idempotency_store_rejects_key_argument_conflict():
+    store = IdempotencyStore()
+
+    store.execute_once(
+        "key-1",
+        {"amount": 100},
+        lambda: {"ok": True},
+    )
+
+    with pytest.raises(IdempotencyConflict):
+        store.execute_once(
+            "key-1",
+            {"amount": 200},
+            lambda: {"ok": True},
+        )
+
+
+def test_idempotency_store_blocks_uncertain_replay():
+    store = IdempotencyStore()
+
+    class UncertainError(RuntimeError):
+        execution_may_have_committed = True
+
+    def operation():
+        raise UncertainError("commit status unknown")
+
+    with pytest.raises(IdempotencyUncertain):
+        store.execute_once(
+            "uncertain-key",
+            {"action": "transfer"},
+            operation,
+        )
+
+    with pytest.raises(IdempotencyUncertain):
+        store.execute_once(
+            "uncertain-key",
+            {"action": "transfer"},
+            lambda: {"should": "not run"},
+        )
+
+
+# ============================================================
+# 9. Recovery verifier
+# ============================================================
+
+def test_recovery_verifier_passes_required_check():
+    verifier = RecoveryVerifier()
+
+    verifier.add_check(
+        RecoveryCheck(
+            check_id="database-healthy",
+            name="Database healthy",
+            predicate=lambda snapshot: (
+                snapshot.get("database") == "healthy"
+            ),
+        )
+    )
+
+    report = verifier.run(
+        {"database": "healthy"}
+    )
+
+    assert report.success is True
+
+
+def test_recovery_verifier_fails_required_check():
+    verifier = RecoveryVerifier()
+
+    verifier.add_check(
+        RecoveryCheck(
+            check_id="database-healthy",
+            name="Database healthy",
+            predicate=lambda snapshot: (
+                snapshot.get("database") == "healthy"
+            ),
+        )
+    )
+
+    report = verifier.run(
+        {"database": "down"}
+    )
+
+    assert report.success is False
+
+
+# ============================================================
+# 10. Resilient execution
+# ============================================================
+
+def test_resilient_executor_success():
+    interceptor = ToolInterceptor(make_registry())
+    executor = ResilientToolExecutor(interceptor)
+
+    report = executor.execute(
+        make_request()
+    )
+
+    assert report.success is True
+    assert report.output == {"result": 5}
+    assert report.attempts == 1
+
+
+def test_resilient_executor_idempotency_replay():
+    registry = ToolRegistry()
+    calls = {"count": 0}
+
+    def handler():
+        calls["count"] += 1
+        return {"value": calls["count"]}
+
+    registry.register(
+        name="count",
+        handler=handler,
+        input_schema={"type": "object"},
+    )
+
+    executor = ResilientToolExecutor(
+        ToolInterceptor(registry)
+    )
+
+    first = executor.execute(
+        make_request("count", {}),
+        idempotency_key="stable-key",
+    )
+
+    second = executor.execute(
+        make_request("count", {}),
+        idempotency_key="stable-key",
+    )
+
+    assert first.success is True
+    assert second.success is True
+    assert second.idempotency_replayed is True
+    assert calls["count"] == 1
+
+
+# ============================================================
+# 11. Timeout executor
+# ============================================================
+
+def test_timeout_executor_returns_normal_result():
+    class SuccessfulExecutor:
+        def execute(self, request):
+            return {"success": True, "output": "done"}
+
+    executor = ExecutionTimeoutExecutor(
+        SuccessfulExecutor(),
+        timeout_seconds=1,
+    )
+
+    result = executor.execute(
+        make_request()
+    )
+
+    assert result == {"success": True, "output": "done"}
+
+
+def test_timeout_executor_reports_uncertain_timeout():
+    class SlowExecutor:
+        def execute(self, request):
+            time.sleep(0.2)
+            return {"success": True}
+
+    executor = ExecutionTimeoutExecutor(
+        SlowExecutor(),
+        timeout_seconds=0.02,
+    )
+
+    result = executor.execute(
+        make_request()
+    )
+
+    assert result.timed_out is True
+    assert result.uncertain is True
+    assert result.execution_may_have_committed is True
+
+
+def test_timeout_executor_rejects_invalid_timeout():
+    class SimpleExecutor:
+        def execute(self, request):
+            return {"success": True}
+
+    with pytest.raises(ValidationError):
+        ExecutionTimeoutExecutor(
+            SimpleExecutor(),
+            timeout_seconds=0,
+        )
+
+
+# ============================================================
+# 12. Concurrent execution
+# ============================================================
+
+def test_concurrent_runner_executes_multiple_requests():
+    registry = make_registry()
+    interceptor = ToolInterceptor(registry)
+    resilient = ResilientToolExecutor(interceptor)
+
+    runner = ConcurrentExecutionRunner(
+        resilient,
+        max_workers=3,
+    )
+
+    requests = [
+        make_request(arguments={"a": 1, "b": 2}),
+        make_request(arguments={"a": 3, "b": 4}),
+        make_request(arguments={"a": 5, "b": 6}),
+    ]
+
+    report = runner.run(requests)
+
+    assert report.request_count == 3
+    assert report.success_count == 3
+    assert report.failure_count == 0
+
+
+def test_concurrent_runner_rejects_empty_requests():
+    registry = make_registry()
+    resilient = ResilientToolExecutor(
+        ToolInterceptor(registry)
+    )
+
+    runner = ConcurrentExecutionRunner(resilient)
+
+    with pytest.raises(ValidationError):
+        runner.run([])
+
+
+def test_concurrent_stress_runner_runs_multiple_rounds():
+    registry = make_registry()
+    resilient = ResilientToolExecutor(
+        ToolInterceptor(registry)
+    )
+
+    concurrent = ConcurrentExecutionRunner(
+        resilient,
+        max_workers=2,
+    )
+
+    stress = ConcurrentStressRunner(concurrent)
+
+    requests = [
+        make_request(arguments={"a": 1, "b": 2}),
+        make_request(arguments={"a": 3, "b": 4}),
+    ]
+
+    report = stress.run(
+        requests,
+        rounds=2,
+    )
+
+    assert report.rounds == 2
+    assert report.total_requests == 4
+    assert report.total_successes == 4
+
+
+# ============================================================
+# 13. Resource locking
+# ============================================================
+
+def test_resource_lock_manager_executes_operation():
+    manager = ResourceLockManager()
+
+    result = manager.run_with_locks(
+        resource_keys=[("account_id", "A-1")],
+        operation=lambda: "completed",
+    )
+
+    assert result == "completed"
+
+
+def test_resource_lock_manager_releases_locks_after_error():
+    manager = ResourceLockManager()
+
+    def failing_operation():
+        raise RuntimeError("failure")
+
+    with pytest.raises(RuntimeError):
+        manager.run_with_locks(
+            [("account_id", "A-1")],
+            failing_operation,
+        )
+
+    snapshot = manager.snapshot()
+
+    assert snapshot["active_resource_locks"] == 0
+
+
+def test_resource_locking_executor_supports_custom_resource_fields():
+    registry = make_registry()
+    interceptor = ToolInterceptor(registry)
+
+    executor = ResourceLockingExecutor(
+        interceptor,
+        resource_fields=("tenant_ref", "workspace_ref"),
+    )
+
+    request = make_request(
+        arguments={
+            "a": 1,
+            "b": 2,
+            "tenant_ref": "tenant-1",
+            "workspace_ref": "workspace-1",
+        }
+    )
+
+    keys = executor.get_resource_keys(request)
+
+    assert len(keys) == 2
+    assert {key[0] for key in keys} == {
+        "tenant_ref",
+        "workspace_ref",
+    }
+
+
+# ============================================================
+# 14. Tool concurrency limiter
+# ============================================================
+
+def test_tool_concurrency_limiter_executes_request():
+    registry = make_registry()
+    interceptor = ToolInterceptor(registry)
+
+    limiter = ToolConcurrencyLimiter(
+        interceptor,
+        max_concurrent_by_tool={"add": 2},
+    )
+
+    result = limiter.execute(make_request())
+
+    assert result.success is True
+    assert result.output == {"result": 5}
+
+
+def test_tool_concurrency_limiter_rejects_invalid_limit():
+    registry = make_registry()
+    interceptor = ToolInterceptor(registry)
+
+    with pytest.raises(ValidationError):
+        ToolConcurrencyLimiter(
+            interceptor,
+            max_concurrent_by_tool={"add": 0},
+        )
+
+
+# ============================================================
+# Critical integrity regression tests
+# ============================================================
+
+def test_idempotency_serialization_failure_is_uncertain():
+    store = IdempotencyStore()
+    calls = {"count": 0}
+
+    def operation():
+        calls["count"] += 1
+        return object()
+
+    with pytest.raises(IdempotencyUncertain):
+        store.execute_once(
+            "serialization-after-side-effect",
+            {"action": "charge"},
+            operation,
+        )
+
+    with pytest.raises(IdempotencyUncertain):
+        store.execute_once(
+            "serialization-after-side-effect",
+            {"action": "charge"},
+            operation,
+        )
+
+    assert calls["count"] == 1
+
+
+def test_chaos_max_triggers_is_atomic_under_concurrency():
+    engine = ChaosEngine(enabled=True)
+
+    engine.add_rule(
+        ChaosFaultRule(
+            rule_id="single-trigger",
+            name="Only one trigger",
+            fault_type="exception",
+            probability=1.0,
+            max_triggers=1,
+        )
+    )
+
+    results = []
+    result_lock = threading.Lock()
+
+    def evaluate(index):
+        result = engine.evaluate(
+            tool_name="charge",
+            call_id=f"parallel-{index}",
+            phase="before",
+        )
+
+        with result_lock:
+            results.append(result.triggered)
+
+    threads = [
+        threading.Thread(target=evaluate, args=(index,))
+        for index in range(30)
+    ]
+
+    for thread in threads:
+        thread.start()
+
+    for thread in threads:
+        thread.join()
+
+    assert sum(results) == 1
+
+
+def test_timeout_executor_preserves_original_exception():
+    class UncertainExecutionError(RuntimeError):
+        execution_may_have_committed = True
+        retryable = False
+        failure_phase = "post_execution"
+
+    error = UncertainExecutionError("commit outcome unknown")
+    executor = FakeExecutor(error=error)
+
+    timeout_executor = ExecutionTimeoutExecutor(
+        executor,
+        timeout_seconds=1,
+    )
+
+    with pytest.raises(UncertainExecutionError) as captured:
+        timeout_executor.execute(make_request())
+
+    assert captured.value.execution_may_have_committed is True
+    assert captured.value.retryable is False
+    assert captured.value.failure_phase == "post_execution"
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"max_attempts": True},
+        {"max_attempts": 1.5},
+        {"initial_delay_seconds": float("nan")},
+        {"initial_delay_seconds": float("inf")},
+        {"backoff_multiplier": float("nan")},
+        {"max_delay_seconds": float("inf")},
+        {"jitter_ratio": float("nan")},
+        {"jitter_ratio": 1.1},
+        {"retry_uncertain_operations": 1},
+    ],
+)
+def test_retry_policy_rejects_invalid_configuration(kwargs):
+    with pytest.raises(ConfigurationError):
+        RetryPolicy(**kwargs)
+
+
+def test_retry_policy_rejects_non_integer_attempt():
+    policy = RetryPolicy()
+
+    with pytest.raises(ValidationError):
+        policy.delay_for_attempt(1.5)
+
+
+def test_deadline_rejects_invalid_timeout():
+    from agent_integrity import Deadline
+
+    for value in (
+        True,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+    ):
+        with pytest.raises((TypeError, ValueError)):
+            Deadline(value)
+
+
+def test_engine_config_rejects_boolean_integer_limit():
+    from agent_integrity import EngineConfig
+
+    with pytest.raises(ValueError):
+        EngineConfig(max_tool_calls=True)
+
+
+
+# ============================================================
+# Additional resource, concurrency and validation regressions
+# ============================================================
+
+def test_resource_tracker_does_not_increment_over_limit():
+    from agent_integrity import (
+        ResourceLimits,
+        ResourceTracker,
+        ExecutionLimitExceeded,
+    )
+
+    tracker = ResourceTracker(
+        ResourceLimits(
+            max_tool_calls=1,
+            max_events=1,
+        )
+    )
+
+    assert tracker.record_tool_call() == 1
+
+    with pytest.raises(ExecutionLimitExceeded):
+        tracker.record_tool_call()
+
+    assert tracker.tool_calls == 1
+
+    assert tracker.record_event() == 1
+
+    with pytest.raises(ExecutionLimitExceeded):
+        tracker.record_event()
+
+    assert tracker.event_count == 1
+
+
+def test_resource_limits_reject_boolean_integer_values():
+    from agent_integrity import ResourceLimits
+
+    for field in (
+        "max_tool_calls",
+        "max_execution_depth",
+        "max_events",
+        "max_state_bytes",
+    ):
+        with pytest.raises(ValueError):
+            ResourceLimits(**{field: True})
+
+
+def test_tool_interceptor_rejects_boolean_max_calls():
+    from agent_integrity import ToolInterceptor, ToolRegistry
+
+    with pytest.raises(Exception):
+        ToolInterceptor(ToolRegistry(), max_calls=True)
+
+
+def test_tool_interceptor_does_not_increment_over_limit():
+    from agent_integrity import (
+        ToolInterceptor,
+        ToolRegistry,
+        ExecutionLimitExceeded,
+    )
+
+    registry = ToolRegistry()
+    registry.register(
+        name="simple",
+        handler=lambda: {"ok": True},
+        input_schema={"type": "object"},
+    )
+
+    interceptor = ToolInterceptor(registry, max_calls=1)
+
+    first = interceptor.execute(make_request("simple", {}))
+    assert first.success is True
+
+    second = interceptor.execute(make_request("simple", {}))
+    assert second.success is False
+
+    assert interceptor.snapshot()["total_calls"] == 1
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"probability": float("nan")},
+        {"probability": float("inf")},
+        {"probability": True},
+        {"delay_seconds": float("nan")},
+        {"delay_seconds": float("inf")},
+        {"max_triggers": True},
+        {"enabled": 1},
+        {"exception_message": 123},
+    ],
+)
+def test_chaos_rule_rejects_invalid_values(kwargs):
+    from agent_integrity import ChaosFaultRule
+
+    base = {
+        "rule_id": "validation-rule",
+        "name": "Validation rule",
+        "fault_type": "exception",
+    }
+    base.update(kwargs)
+
+    with pytest.raises(Exception):
+        ChaosFaultRule(**base)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"max_delay_seconds": float("nan")},
+        {"max_delay_seconds": float("inf")},
+        {"max_delay_seconds": True},
+        {"max_events": True},
+        {"max_events": 1.5},
+        {"enabled": 1},
+    ],
+)
+def test_chaos_engine_rejects_invalid_configuration(kwargs):
+    from agent_integrity import ChaosEngine
+
+    with pytest.raises(Exception):
+        ChaosEngine(**kwargs)
+
+
+def test_resource_lock_manager_rejects_unhashable_resource_key():
+    from agent_integrity import ResourceLockManager
+
+    manager = ResourceLockManager()
+
+    with pytest.raises(Exception):
+        manager.run_with_locks(
+            resource_keys=[["unhashable"]],
+            operation=lambda: True,
+        )
+
+
+def test_concurrent_runner_tracks_all_configured_resource_fields():
+    from agent_integrity import ConcurrentExecutionRunner
+
+    class DummyExecutor:
+        def execute(self, **kwargs):
+            return {"success": True}
+
+    runner = ConcurrentExecutionRunner(
+        DummyExecutor(),
+        resource_key_fields=(
+            "tenant_ref",
+            "workspace_ref",
+        ),
+    )
+
+    request = make_request(
+        arguments={
+            "tenant_ref": "tenant-1",
+            "workspace_ref": "workspace-1",
+        }
+    )
+
+    identities = runner._resource_identity(
+        request,
+        runner.resource_key_fields,
+    )
+
+    assert len(identities) == 2
+    assert {item[0] for item in identities} == {
+        "tenant_ref",
+        "workspace_ref",
+    }
+
+
+def test_timeout_executor_rejects_excess_active_workers():
+    from agent_integrity import (
+        ExecutionTimeoutExecutor,
+        ExecutionLimitExceeded,
+    )
+
+    started = threading.Event()
+    release = threading.Event()
+
+    class BlockingExecutor:
+        def execute(self, request):
+            started.set()
+            release.wait(timeout=2)
+            return {"success": True}
+
+    executor = ExecutionTimeoutExecutor(
+        BlockingExecutor(),
+        timeout_seconds=0.05,
+        max_workers=1,
+        max_history=10,
+    )
+
+    try:
+        first = executor.execute(make_request())
+        assert first.timed_out is True
+        assert started.is_set()
+
+        with pytest.raises(ExecutionLimitExceeded):
+            executor.execute(make_request())
+
+    finally:
+        release.set()
+        time.sleep(0.1)
+
+
+def test_timeout_executor_rejects_invalid_capacity():
+    from agent_integrity import ExecutionTimeoutExecutor
+
+    class DummyExecutor:
+        def execute(self, request):
+            return {"success": True}
+
+    for field, value in (
+        ("max_workers", True),
+        ("max_workers", 0),
+        ("max_history", True),
+        ("max_history", 0),
+    ):
+        with pytest.raises(Exception):
+            ExecutionTimeoutExecutor(
+                DummyExecutor(),
+                timeout_seconds=1,
+                **{field: value},
+            )
+
+
+
+# PHASE 2: ADAPTER FOUNDATION TESTS
+
+# PHASE 2: ADAPTER FOUNDATION TESTS
+
+
+
+def test_adapter_registry_registers_and_resolves_adapter():
+    registry = AgentAdapterRegistry()
+    adapter = CallableAgentAdapter("custom")
+
+    registry.register(adapter)
+
+    assert registry.get("custom") is adapter
+    assert registry.names() == ("custom",)
+    assert registry.count() == 1
+
+
+def test_adapter_registry_rejects_duplicate_framework():
+    registry = AgentAdapterRegistry()
+    registry.register(CallableAgentAdapter("custom"))
+
+    with pytest.raises(ConfigurationError):
+        registry.register(CallableAgentAdapter("custom"))
+
+
+def test_adapter_registry_rejects_invalid_adapter():
+    registry = AgentAdapterRegistry()
+
+    with pytest.raises(ConfigurationError):
+        registry.register(object())
+
+
+def test_event_collector_captures_detached_tool_call():
+    collector = AgentEventCollector()
+    arguments = {"account_id": "A-1"}
+
+    event = collector.record_tool_call(
+        "lookup_account",
+        arguments,
+        output={"status": "active"},
+    )
+
+    arguments["account_id"] = "CHANGED"
+
+    assert len(collector) == 1
+    assert event.arguments["account_id"] == "A-1"
+    assert collector.to_list()[0]["tool_name"] == "lookup_account"
+
+
+def test_event_collector_enforces_capacity():
+    collector = AgentEventCollector(maximum_events=1)
+    collector.record_tool_call("first", {})
+
+    with pytest.raises(ExecutionLimitExceeded):
+        collector.record_tool_call("second", {})
+
+
+def test_callable_adapter_runner_returns_normalized_success():
+    adapter = CallableAgentAdapter("custom")
+    runner = AgentAdapterRunner()
+
+    result = runner.execute(
+        adapter,
+        lambda value: {"answer": value["question"]},
+        {"question": "hello"},
+    )
+
+    assert result.success is True
+    assert result.framework == "custom"
+    assert result.output == {"answer": "hello"}
+    assert result.error is None
+
+
+def test_callable_adapter_runner_captures_agent_failure():
+    def failing_agent(value):
+        raise RuntimeError("agent crashed")
+
+    result = AgentAdapterRunner().execute(
+        CallableAgentAdapter(),
+        failing_agent,
+        {"input": "test"},
+    )
+
+    assert result.success is False
+    assert result.output is None
+    assert "RuntimeError: agent crashed" == result.error
+
+
+def test_custom_adapter_can_emit_tool_events():
+    class RecordingAdapter(AgentAdapter):
+        def __init__(self):
+            super().__init__("recording")
+
+        def run(self, agent, input, *, context=None, events):
+            events.record_tool_call(
+                "search",
+                {"query": input},
+                output={"matches": 2},
+            )
+            return {"done": True}
+
+    result = AgentAdapterRunner().execute(
+        RecordingAdapter(),
+        object(),
+        "agent integrity",
+    )
+
+    assert result.success is True
+    assert len(result.tool_calls) == 1
+    assert result.tool_calls[0].tool_name == "search"
+    assert result.tool_calls[0].output == {"matches": 2}
+
+
+def test_adapter_runner_rejects_non_adapter():
+    with pytest.raises(ConfigurationError):
+        AgentAdapterRunner().execute(
+            object(),
+            object(),
+            {},
+        )
+
+
+
+def test_adapter_runner_preserves_tool_events_when_adapter_fails():
+    class FailingRecordingAdapter(AgentAdapter):
+        def __init__(self):
+            super().__init__("failing_recording")
+
+        def run(self, agent, input, *, context=None, events):
+            events.record_tool_call(
+                "write_record",
+                {"record_id": "R-1"},
+                output={"accepted": True},
+            )
+            raise RuntimeError("failure after tool call")
+
+    result = AgentAdapterRunner().execute(
+        FailingRecordingAdapter(),
+        object(),
+        {},
+    )
+
+    assert result.success is False
+    assert result.error == "RuntimeError: failure after tool call"
+    assert len(result.tool_calls) == 1
+    assert result.tool_calls[0].tool_name == "write_record"
+    assert result.tool_calls[0].output == {"accepted": True}
+
+
+def test_adapter_runner_passes_context_to_adapter():
+    class ContextAdapter(AgentAdapter):
+        def __init__(self):
+            super().__init__("context_adapter")
+
+        def run(self, agent, input, *, context=None, events):
+            return {
+                "input": input,
+                "tenant": context["tenant"],
+            }
+
+    result = AgentAdapterRunner().execute(
+        ContextAdapter(),
+        object(),
+        {"task": "inspect"},
+        context={"tenant": "tenant-1"},
+    )
+
+    assert result.success is True
+    assert result.output == {
+        "input": {"task": "inspect"},
+        "tenant": "tenant-1",
+    }
+
+
+def test_adapter_registry_supports_explicit_overwrite():
+    registry = AgentAdapterRegistry()
+    first = CallableAgentAdapter("custom")
+    second = CallableAgentAdapter("custom", version="2")
+
+    registry.register(first)
+    registry.register(second, overwrite=True)
+
+    assert registry.get("custom") is second
+    assert registry.count() == 1
+
+
+def test_adapter_registry_unregisters_adapter():
+    registry = AgentAdapterRegistry()
+    adapter = CallableAgentAdapter("custom")
+    registry.register(adapter)
+
+    removed = registry.unregister("custom")
+
+    assert removed is adapter
+    assert registry.count() == 0
+
+    with pytest.raises(ConfigurationError):
+        registry.get("custom")
+
+
+def test_event_collector_collects_concurrent_tool_calls():
+    import threading
+
+    collector = AgentEventCollector()
+    worker_count = 20
+
+    threads = [
+        threading.Thread(
+            target=collector.record_tool_call,
+            args=(f"tool_{index}", {"index": index}),
+        )
+        for index in range(worker_count)
+    ]
+
+    for thread in threads:
+        thread.start()
+
+    for thread in threads:
+        thread.join()
+
+    events = collector.snapshot()
+
+    assert len(events) == worker_count
+    assert {event.arguments["index"] for event in events} == set(
+        range(worker_count)
+    )
+
+def test_adapter_runner_rejects_unserializable_input():
+    calls = []
+
+    def agent(value):
+        calls.append(value)
+        return {"ok": True}
+
+    result = AgentAdapterRunner().execute(
+        CallableAgentAdapter(),
+        agent,
+        object(),
+    )
+
+    assert result.success is False
+    assert result.output is None
+    assert result.error is not None
+    assert calls == []
+
+
+def test_adapter_runner_converts_unserializable_output_to_failure():
+    result = AgentAdapterRunner().execute(
+        CallableAgentAdapter(),
+        lambda value: object(),
+        {"task": "inspect"},
+    )
+
+    assert result.success is False
+    assert result.output is None
+    assert result.error is not None
+
+
+def test_adapter_runner_detaches_metadata_from_caller():
+    metadata = {
+        "tenant": "tenant-1",
+        "details": {"labels": ["production"]},
+    }
+
+    result = AgentAdapterRunner().execute(
+        CallableAgentAdapter(),
+        lambda value: {"ok": True},
+        {"task": "inspect"},
+        metadata=metadata,
+    )
+
+    metadata["details"]["labels"].append("mutated")
+
+    assert result.success is True
+    assert result.metadata == {
+        "tenant": "tenant-1",
+        "details": {"labels": ["production"]},
+    }
+
+
+def test_tool_call_recorder_captures_successful_calls():
+    from agent_integrity import AgentEventCollector, AgentToolCallRecorder
+
+    collector = AgentEventCollector()
+    recorder = AgentToolCallRecorder(collector)
+
+    result = recorder.invoke(
+        "create_record",
+        {"record_id": "R-1"},
+        lambda record_id: {"created": record_id},
+        call_id="call_1",
+        metadata={"source": "test"},
+    )
+
+    assert result == {"created": "R-1"}
+
+    events = collector.snapshot()
+    assert len(events) == 1
+
+    event = events[0]
+    assert event.tool_name == "create_record"
+    assert event.arguments == {"record_id": "R-1"}
+    assert event.call_id == "call_1"
+    assert event.output == {"created": "R-1"}
+    assert event.error is None
+    assert event.started_at is not None
+    assert event.finished_at is not None
+    assert event.metadata == {"source": "test"}
+
+
+def test_tool_call_recorder_captures_failure_and_reraises():
+    from agent_integrity import AgentEventCollector, AgentToolCallRecorder
+
+    collector = AgentEventCollector()
+    recorder = AgentToolCallRecorder(collector)
+
+    def failing_tool(value):
+        raise RuntimeError("tool execution failed")
+
+    with pytest.raises(RuntimeError, match="tool execution failed"):
+        recorder.invoke(
+            "unstable_tool",
+            {"value": 10},
+            failing_tool,
+        )
+
+    events = collector.snapshot()
+    assert len(events) == 1
+    assert events[0].tool_name == "unstable_tool"
+    assert events[0].error == "RuntimeError: tool execution failed"
+    assert events[0].output is None
+    assert events[0].finished_at is not None
+
+
+def test_tool_call_recorder_rejects_invalid_arguments_before_execution():
+    from agent_integrity import AgentEventCollector, AgentToolCallRecorder
+
+    collector = AgentEventCollector()
+    recorder = AgentToolCallRecorder(collector)
+    calls = []
+
+    def tool(**kwargs):
+        calls.append(kwargs)
+        return {"ok": True}
+
+    with pytest.raises(ValidationError):
+        recorder.invoke(
+            "safe_tool",
+            ["not", "a", "mapping"],
+            tool,
+        )
+
+    assert calls == []
+    assert len(collector) == 0
+
+
+def test_tool_recorder_rejects_full_collector_before_tool_execution():
+    from agent_integrity import AgentEventCollector, AgentToolCallRecorder
+
+    collector = AgentEventCollector(maximum_events=1)
+    collector.record_tool_call("existing_tool", {})
+
+    recorder = AgentToolCallRecorder(collector)
+    calls = []
+
+    def tool():
+        calls.append(True)
+        return {"ok": True}
+
+    with pytest.raises(ExecutionLimitExceeded):
+        recorder.invoke("new_tool", {}, tool)
+
+    assert calls == []
+    assert len(collector) == 1
+
+
+def test_tool_recorder_reserves_capacity_for_concurrent_calls():
+    from agent_integrity import AgentEventCollector, AgentToolCallRecorder
+
+    collector = AgentEventCollector(maximum_events=1)
+    recorder = AgentToolCallRecorder(collector)
+
+    started = threading.Event()
+    release = threading.Event()
+    first_errors = []
+    second_calls = []
+
+    def blocking_tool():
+        started.set()
+        if not release.wait(timeout=5):
+            raise RuntimeError("Test synchronization timed out")
+        return {"completed": True}
+
+    def first_worker():
+        try:
+            recorder.invoke("first_tool", {}, blocking_tool)
+        except Exception as exc:
+            first_errors.append(exc)
+
+    worker = threading.Thread(target=first_worker)
+    worker.start()
+
+    try:
+        assert started.wait(timeout=5)
+
+        with pytest.raises(ExecutionLimitExceeded):
+            recorder.invoke(
+                "second_tool",
+                {},
+                lambda: second_calls.append(True),
+            )
+
+        assert second_calls == []
+    finally:
+        release.set()
+        worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert first_errors == []
+    assert len(collector) == 1
+
+
+def test_openai_agents_adapter_captures_tool_events(monkeypatch):
+    import asyncio
+    import sys
+    import types
+
+    from agent_integrity import (
+        AgentEventCollector,
+        OpenAIAgentsAdapter,
+    )
+
+    class FakeRunHooks:
+        pass
+
+    class FakeRunner:
+        @staticmethod
+        def run_sync(agent, input, *, context=None, hooks=None,
+                     max_turns=None, run_config=None):
+            tool_context = types.SimpleNamespace(
+                tool_call_id="call_123",
+                tool_name="lookup_record",
+                tool_arguments={"record_id": "R-1"},
+            )
+            tool = types.SimpleNamespace(name="lookup_record")
+
+            asyncio.run(
+                hooks.on_tool_start(
+                    tool_context,
+                    agent,
+                    tool,
+                )
+            )
+
+            asyncio.run(
+                hooks.on_tool_end(
+                    tool_context,
+                    agent,
+                    tool,
+                    {"found": True},
+                )
+            )
+
+            return types.SimpleNamespace(
+                final_output={"answer": "record found"}
+            )
+
+    fake_agents = types.ModuleType("agents")
+    fake_agents.Runner = FakeRunner
+    fake_agents.RunHooks = FakeRunHooks
+    monkeypatch.setitem(sys.modules, "agents", fake_agents)
+
+    adapter = OpenAIAgentsAdapter(max_turns=5)
+    collector = AgentEventCollector()
+
+    result = adapter.run(
+        object(),
+        "Find record R-1",
+        context={"tenant": "tenant-1"},
+        events=collector,
+    )
+
+    assert result == {"answer": "record found"}
+
+    events = collector.snapshot()
+    assert len(events) == 1
+    assert events[0].tool_name == "lookup_record"
+    assert events[0].arguments == {"record_id": "R-1"}
+    assert events[0].call_id == "call_123"
+    assert events[0].output == {"found": True}
+    assert events[0].metadata["source"] == "openai_agents"
+
+
+def test_openai_agents_adapter_forwards_context_and_configuration(
+    monkeypatch,
+):
+    import sys
+    import types
+
+    from agent_integrity import (
+        AgentEventCollector,
+        OpenAIAgentsAdapter,
+    )
+
+    expected_context = {"tenant": "tenant-42"}
+    captured = {}
+
+    class FakeRunHooks:
+        pass
+
+    class FakeRunner:
+        @staticmethod
+        def run_sync(agent, input, **kwargs):
+            captured["agent"] = agent
+            captured["input"] = input
+            captured.update(kwargs)
+
+            return types.SimpleNamespace(final_output="completed")
+
+    fake_agents = types.ModuleType("agents")
+    fake_agents.Runner = FakeRunner
+    fake_agents.RunHooks = FakeRunHooks
+    monkeypatch.setitem(sys.modules, "agents", fake_agents)
+
+    adapter = OpenAIAgentsAdapter(
+        max_turns=7,
+        run_config={"tracing_disabled": True},
+    )
+
+    agent = object()
+    result = adapter.run(
+        agent,
+        "test input",
+        context=expected_context,
+        events=AgentEventCollector(),
+    )
+
+    assert result == "completed"
+    assert captured["agent"] is agent
+    assert captured["input"] == "test input"
+    assert captured["context"] is expected_context
+    assert captured["max_turns"] == 7
+    assert captured["run_config"] == {"tracing_disabled": True}
+
+
+def test_openai_agents_adapter_reports_missing_optional_dependency(
+    monkeypatch,
+):
+    import sys
+
+    from agent_integrity import OpenAIAgentsAdapter
+
+    monkeypatch.setitem(sys.modules, "agents", None)
+
+    with pytest.raises(ConfigurationError, match="optional"):
+        OpenAIAgentsAdapter()
+
+
+
+def test_openai_agents_adapter_captures_real_function_tool_call():
+    agents = pytest.importorskip("agents")
+    testing = pytest.importorskip("agents.testing")
+
+    Agent = agents.Agent
+    function_tool = agents.function_tool
+    ScriptedModel = testing.ScriptedModel
+    assistant_message = testing.assistant_message
+    function_call = testing.function_call
+
+    invoked = []
+
+    @function_tool
+    def lookup_account(account_id: str) -> str:
+        invoked.append(account_id)
+        return f"account:{account_id}:active"
+
+    model = ScriptedModel([
+        [
+            function_call(
+                "lookup_account",
+                {"account_id": "A-101"},
+                call_id="call-001",
+            )
+        ],
+        [assistant_message("Account checked successfully.")],
+    ])
+
+    agent = Agent(
+        name="IntegrationTestAgent",
+        instructions="Use lookup_account when asked to check an account.",
+        tools=[lookup_account],
+        model=model,
+    )
+
+    result = AgentAdapterRunner().execute(
+        OpenAIAgentsAdapter(),
+        agent,
+        "Check account A-101.",
+    )
+
+    assert result.success is True
+    assert invoked == ["A-101"]
+    assert len(result.tool_calls) == 1
+
+    event = result.tool_calls[0]
+    assert event.tool_name == "lookup_account"
+    assert event.arguments == {"account_id": "A-101"}
+    assert event.call_id == "call-001"
+    assert event.output == "account:A-101:active"
+
+
+def test_openai_agents_adapter_captures_multiple_tool_calls():
+    agents = pytest.importorskip("agents")
+    testing = pytest.importorskip("agents.testing")
+
+    Agent = agents.Agent
+    function_tool = agents.function_tool
+    ScriptedModel = testing.ScriptedModel
+    assistant_message = testing.assistant_message
+    function_call = testing.function_call
+
+    invoked = []
+
+    @function_tool
+    def lookup_account(account_id: str) -> str:
+        invoked.append(account_id)
+        return f"account:{account_id}:active"
+
+    model = ScriptedModel([
+        [
+            function_call(
+                "lookup_account",
+                {"account_id": "A-101"},
+                call_id="call-101",
+            ),
+            function_call(
+                "lookup_account",
+                {"account_id": "A-202"},
+                call_id="call-202",
+            ),
+        ],
+        [assistant_message("Both accounts checked.")],
+    ])
+
+    agent = Agent(
+        name="MultiToolIntegrationTestAgent",
+        instructions="Use lookup_account for every requested account.",
+        tools=[lookup_account],
+        model=model,
+    )
+
+    result = AgentAdapterRunner().execute(
+        OpenAIAgentsAdapter(),
+        agent,
+        "Check accounts A-101 and A-202.",
+    )
+
+    assert result.success is True
+    assert set(invoked) == {"A-101", "A-202"}
+    assert len(result.tool_calls) == 2
+
+    events = {
+        event.call_id: event
+        for event in result.tool_calls
+    }
+
+    assert set(events) == {"call-101", "call-202"}
+    assert events["call-101"].arguments == {"account_id": "A-101"}
+    assert events["call-202"].arguments == {"account_id": "A-202"}
+    assert events["call-101"].output == "account:A-101:active"
+    assert events["call-202"].output == "account:A-202:active"
+
+def test_openai_agents_adapter_classifies_default_tool_failure_result(monkeypatch):
+    """Test SDK default-error classification without private SDK test helpers."""
+    import asyncio
+    import sys
+    import types
+
+    from agent_integrity import AgentAdapterRunner, OpenAIAgentsAdapter
+
+    class FakeRunHooks:
+        pass
+
+    class FakeRunner:
+        @staticmethod
+        def run_sync(agent, input, *, context=None, hooks=None, **kwargs):
+            tool_context = types.SimpleNamespace(
+                tool_call_id="failure-101",
+                tool_name="failing_tool",
+                tool_arguments='{"account_id": "A-101"}',
+            )
+            tool = types.SimpleNamespace(name="failing_tool")
+
+            asyncio.run(hooks.on_tool_start(tool_context, agent, tool))
+            # This is the generic result emitted by the SDK's default
+            # tool-error handler when it suppresses the original exception.
+            asyncio.run(hooks.on_tool_end(
+                tool_context,
+                agent,
+                tool,
+                "An error occurred while running the tool.",
+            ))
+            return types.SimpleNamespace(final_output="The tool failed.")
+
+    fake_agents = types.ModuleType("agents")
+    fake_agents.Runner = FakeRunner
+    fake_agents.RunHooks = FakeRunHooks
+    monkeypatch.setitem(sys.modules, "agents", fake_agents)
+
+    result = AgentAdapterRunner().execute(
+        OpenAIAgentsAdapter(),
+        object(),
+        "Check account A-101.",
+    )
+
+    assert result.success is True
+    assert len(result.tool_calls) == 1
+    event = result.tool_calls[0]
+    assert event.call_id == "failure-101"
+    assert event.tool_name == "failing_tool"
+    assert event.arguments == {"account_id": "A-101"}
+    assert event.output is None
+    assert event.error is not None
+    assert "execution failure" in event.error
+    assert event.metadata["failure_handler"] == "openai_agents_default"
+
+
+def test_langgraph_adapter_captures_tool_call():
+    pytest.importorskip("langgraph")
+    pytest.importorskip("langchain_core")
+
+    from typing import TypedDict
+    from langchain_core.tools import tool
+    from langgraph.graph import StateGraph, START, END
+    from agent_integrity import AgentAdapterRunner, LangGraphAdapter
+
+    class State(TypedDict):
+        account_id: str
+        result: str
+
+    @tool
+    def lookup_account(account_id: str) -> str:
+        """Look up an account by ID."""
+        return f"account:{account_id}:active"
+
+    def execute_tool(state: State, config):
+        result = lookup_account.invoke(
+            {"account_id": state["account_id"]},
+            config=config,
+        )
+        return {"result": result}
+
+    builder = StateGraph(State)
+    builder.add_node("execute_tool", execute_tool)
+    builder.add_edge(START, "execute_tool")
+    builder.add_edge("execute_tool", END)
+    graph = builder.compile()
+
+    result = AgentAdapterRunner().execute(
+        LangGraphAdapter(),
+        graph,
+        {"account_id": "A-101"},
+    )
+
+    assert result.success is True
+    assert result.output["result"] == "account:A-101:active"
+    assert len(result.tool_calls) == 1
+
+    event = result.tool_calls[0]
+    assert event.tool_name == "lookup_account"
+    assert event.arguments == {"account_id": "A-101"}
+    assert event.output == "account:A-101:active"
+    assert event.error is None
+    assert event.metadata["source"] == "langgraph"
+
+
+def test_langgraph_adapter_captures_tool_failure():
+    pytest.importorskip("langgraph")
+    pytest.importorskip("langchain_core")
+
+    from typing import TypedDict
+    from langchain_core.tools import tool
+    from langgraph.graph import StateGraph, START, END
+    from agent_integrity import AgentAdapterRunner, LangGraphAdapter
+
+    class State(TypedDict):
+        account_id: str
+
+    @tool
+    def failing_lookup(account_id: str) -> str:
+        """Simulate a failed account lookup."""
+        raise RuntimeError("Simulated account lookup failure")
+
+    def execute_tool(state: State, config):
+        failing_lookup.invoke(
+            {"account_id": state["account_id"]},
+            config=config,
+        )
+        return {}
+
+    builder = StateGraph(State)
+    builder.add_node("execute_tool", execute_tool)
+    builder.add_edge(START, "execute_tool")
+    builder.add_edge("execute_tool", END)
+    graph = builder.compile()
+
+    result = AgentAdapterRunner().execute(
+        LangGraphAdapter(),
+        graph,
+        {"account_id": "A-202"},
+    )
+
+    assert result.success is False
+    assert len(result.tool_calls) == 1
+
+    event = result.tool_calls[0]
+    assert event.tool_name == "failing_lookup"
+    assert event.arguments == {"account_id": "A-202"}
+    assert event.output is None
+    assert event.error is not None
+    assert "Simulated account lookup failure" in event.error
+    assert event.metadata["observation"] == "tool_error_callback"
+
+
+
+def test_langgraph_adapter_preserves_existing_callbacks():
+    pytest.importorskip("langgraph")
+    pytest.importorskip("langchain_core")
+
+    from typing import TypedDict
+    from langchain_core.tools import tool
+    from langchain_core.callbacks import BaseCallbackHandler
+    from langgraph.graph import StateGraph, START, END
+    from agent_integrity import AgentAdapterRunner, LangGraphAdapter
+
+    class State(TypedDict):
+        account_id: str
+        result: str
+
+    class ExistingCallback(BaseCallbackHandler):
+        def __init__(self):
+            self.started = []
+            self.ended = []
+
+        def on_tool_start(self, serialized, input_str, **kwargs):
+            self.started.append(serialized.get("name"))
+
+        def on_tool_end(self, output, **kwargs):
+            self.ended.append(output)
+
+    @tool
+    def lookup_account(account_id: str) -> str:
+        """Look up an account by ID."""
+        return f"account:{account_id}:active"
+
+    def execute_tool(state: State, config):
+        result = lookup_account.invoke(
+            {"account_id": state["account_id"]},
+            config=config,
+        )
+        return {"result": result}
+
+    builder = StateGraph(State)
+    builder.add_node("execute_tool", execute_tool)
+    builder.add_edge(START, "execute_tool")
+    builder.add_edge("execute_tool", END)
+    graph = builder.compile()
+
+    observer = ExistingCallback()
+
+    adapter = LangGraphAdapter(
+        invoke_config={"callbacks": [observer]}
+    )
+
+    result = AgentAdapterRunner().execute(
+        adapter,
+        graph,
+        {"account_id": "A-303"},
+    )
+
+    assert result.success is True
+    assert len(result.tool_calls) == 1
+    assert observer.started == ["lookup_account"]
+    assert observer.ended == ["account:A-303:active"]
+
+
+def test_langgraph_adapter_records_concurrent_tool_calls():
+    pytest.importorskip("langgraph")
+    pytest.importorskip("langchain_core")
+
+    from typing import TypedDict
+    from concurrent.futures import ThreadPoolExecutor
+    from langchain_core.tools import tool
+    from langgraph.graph import StateGraph, START, END
+    from agent_integrity import AgentAdapterRunner, LangGraphAdapter
+
+    class State(TypedDict):
+        account_ids: list[str]
+        results: list[str]
+
+    @tool
+    def lookup_account(account_id: str) -> str:
+        """Look up an account by ID."""
+        return f"account:{account_id}:active"
+
+    def execute_tools(state: State, config):
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(
+                executor.map(
+                    lambda account_id: lookup_account.invoke(
+                        {"account_id": account_id},
+                        config=config,
+                    ),
+                    state["account_ids"],
+                )
+            )
+
+        return {"results": results}
+
+    builder = StateGraph(State)
+    builder.add_node("execute_tools", execute_tools)
+    builder.add_edge(START, "execute_tools")
+    builder.add_edge("execute_tools", END)
+    graph = builder.compile()
+
+    result = AgentAdapterRunner().execute(
+        LangGraphAdapter(),
+        graph,
+        {"account_ids": ["A-401", "A-402"]},
+    )
+
+    assert result.success is True
+    assert len(result.tool_calls) == 2
+
+    events = {
+        event.arguments["account_id"]: event
+        for event in result.tool_calls
+    }
+
+    assert set(events) == {"A-401", "A-402"}
+
+    for account_id, event in events.items():
+        assert event.tool_name == "lookup_account"
+        assert event.output == f"account:{account_id}:active"
+        assert event.error is None
+        assert event.finished_at is not None
+
+
+
+def test_langgraph_adapter_closes_pending_tool_calls_on_failure():
+    pytest.importorskip("langgraph")
+    pytest.importorskip("langchain_core")
+
+    from agent_integrity import AgentAdapterRunner, LangGraphAdapter
+
+    class InterruptedGraph:
+        def invoke(self, input, config):
+            handlers = config["callbacks"]
+            integrity_handler = handlers[-1]
+
+            integrity_handler.on_tool_start(
+                {"name": "transfer_funds"},
+                '{"amount": 500}',
+                run_id="pending-run-501",
+                inputs={"amount": 500},
+            )
+
+            raise RuntimeError("Simulated graph interruption")
+
+    result = AgentAdapterRunner().execute(
+        LangGraphAdapter(),
+        InterruptedGraph(),
+        {"task": "transfer"},
+    )
+
+    assert result.success is False
+    assert "Simulated graph interruption" in result.error
+    assert len(result.tool_calls) == 1
+
+    event = result.tool_calls[0]
+    assert event.tool_name == "transfer_funds"
+    assert event.arguments == {"amount": 500}
+    assert event.output is None
+    assert event.error is not None
+    assert "without a terminal callback" in event.error
+    assert event.metadata["observation"] == "missing_terminal_callback"
+    assert event.finished_at is not None
+
+
+
+def test_tool_recorder_releases_reservation_when_success_recording_fails(
+    monkeypatch,
+):
+    from agent_integrity import AgentEventCollector, AgentToolCallRecorder
+
+    collector = AgentEventCollector(maximum_events=1)
+    recorder = AgentToolCallRecorder(collector)
+    executed = []
+
+    def fail_recording(*args, **kwargs):
+        raise OSError("Evidence storage unavailable")
+
+    monkeypatch.setattr(collector, "record_tool_call", fail_recording)
+
+    with pytest.raises(OSError, match="Evidence storage unavailable"):
+        recorder.invoke(
+            "write_record",
+            {"record_id": "R-1"},
+            lambda record_id: executed.append(record_id) or {"ok": True},
+        )
+
+    assert executed == ["R-1"]
+    assert len(collector) == 0
+    assert collector._reserved_events == 0
+
+    # Capacity must be usable again after the recording failure.
+    collector.reserve_slot()
+    collector.release_slot()
+
+
+
+def test_tool_recorder_preserves_original_tool_exception_when_recording_fails(
+    monkeypatch,
+):
+    from agent_integrity import AgentEventCollector, AgentToolCallRecorder
+
+    collector = AgentEventCollector(maximum_events=1)
+    recorder = AgentToolCallRecorder(collector)
+    original_error = RuntimeError("Original tool failure")
+
+    def failing_tool():
+        raise original_error
+
+    def fail_recording(*args, **kwargs):
+        raise OSError("Evidence storage unavailable")
+
+    monkeypatch.setattr(collector, "record_tool_call", fail_recording)
+
+    with pytest.raises(RuntimeError) as captured:
+        recorder.invoke("unstable_tool", {}, failing_tool)
+
+    assert captured.value is original_error
+    assert len(collector) == 0
+    assert collector._reserved_events == 0
+
+    collector.reserve_slot()
+    collector.release_slot()
+
+
+
+def test_collector_reserved_slot_is_consumed_exactly_once():
+    from agent_integrity import AgentEventCollector
+
+    collector = AgentEventCollector(maximum_events=1)
+
+    collector.reserve_slot()
+
+    with pytest.raises(ExecutionLimitExceeded):
+        collector.reserve_slot()
+
+    event = collector.record_tool_call(
+        "reserved_tool",
+        {"value": 1},
+        output={"ok": True},
+        _reserved=True,
+    )
+
+    assert len(collector) == 1
+    assert collector.snapshot()[0] is event
+    assert collector._reserved_events == 0
+
+    with pytest.raises(ConfigurationError, match="No reserved event slot"):
+        collector.record_tool_call(
+            "unreserved_tool",
+            {},
+            _reserved=True,
+        )
+
+
+
+def test_collector_invalid_event_does_not_consume_reserved_slot():
+    from agent_integrity import AgentEventCollector
+
+    collector = AgentEventCollector(maximum_events=1)
+    collector.reserve_slot()
+
+    with pytest.raises(ValidationError):
+        collector.record_tool_call(
+            "invalid_tool",
+            ["not", "a", "mapping"],
+            _reserved=True,
+        )
+
+    assert len(collector) == 0
+    assert collector._reserved_events == 1
+
+    # The original reservation must still be releasable.
+    collector.release_slot()
+    assert collector._reserved_events == 0
+
+
+
+def test_openai_agents_adapter_closes_pending_tool_call_without_terminal_hook(
+    monkeypatch,
+):
+    import sys
+    import types
+
+    from agent_integrity import AgentAdapterRunner, OpenAIAgentsAdapter
+
+    class FakeRunHooks:
+        pass
+
+    class FakeRunner:
+        @staticmethod
+        def run_sync(agent, input, *, context=None, hooks=None, **kwargs):
+            tool_context = types.SimpleNamespace(
+                tool_call_id="interrupted-call-1",
+                tool_name="transfer_funds",
+                tool_arguments='{"amount": 500}',
+            )
+            tool = types.SimpleNamespace(name="transfer_funds")
+
+            import asyncio
+            asyncio.run(
+                hooks.on_tool_start(tool_context, agent, tool)
+            )
+
+            # Simulate SDK execution ending without on_tool_end.
+            return types.SimpleNamespace(
+                final_output="Execution interrupted"
+            )
+
+    fake_agents = types.ModuleType("agents")
+    fake_agents.Runner = FakeRunner
+    fake_agents.RunHooks = FakeRunHooks
+    monkeypatch.setitem(sys.modules, "agents", fake_agents)
+
+    result = AgentAdapterRunner().execute(
+        OpenAIAgentsAdapter(),
+        object(),
+        "Transfer funds",
+    )
+
+    assert result.success is True
+    assert len(result.tool_calls) == 1
+
+    event = result.tool_calls[0]
+    assert event.tool_name == "transfer_funds"
+    assert event.arguments == {"amount": 500}
+    assert event.call_id == "interrupted-call-1"
+    assert event.output is None
+    assert event.error is not None
+    assert "without a terminal callback" in event.error
+    assert event.metadata["observation"] == "missing_terminal_callback"
+    assert event.finished_at is not None
+
+# Phase 2 CrewAI and MCP integration tests
+
+def _fake_crewai(monkeypatch):
+    import sys, types
+    bus_mod = types.ModuleType('crewai.events.event_bus')
+    types_mod = types.ModuleType('crewai.events.types.tool_usage_events')
+    crew_mod = types.ModuleType('crewai')
+    events_mod = types.ModuleType('crewai.events')
+    types_pkg = types.ModuleType('crewai.events.types')
+    class Started: pass
+    class Finished: pass
+    class Failed: pass
+    class Bus:
+        def __init__(self): self.handlers = {}
+        def on(self, cls):
+            def add(fn): self.handlers.setdefault(cls, []).append(fn); return fn
+            return add
+        def emit(self, event):
+            for cls, fns in tuple(self.handlers.items()):
+                if isinstance(event, cls):
+                    for fn in tuple(fns): fn(self, event)
+        def flush(self): pass
+    bus = Bus()
+    bus_mod.crewai_event_bus = bus
+    types_mod.ToolUsageStartedEvent = Started
+    types_mod.ToolUsageFinishedEvent = Finished
+    types_mod.ToolUsageErrorEvent = Failed
+    crew_mod.__version__ = '1.15.0'; crew_mod.__path__ = []
+    events_mod.__path__ = []; types_pkg.__path__ = []
+    for name, mod in {
+        'crewai': crew_mod, 'crewai.events': events_mod,
+        'crewai.events.event_bus': bus_mod, 'crewai.events.types': types_pkg,
+        'crewai.events.types.tool_usage_events': types_mod,
+    }.items(): monkeypatch.setitem(sys.modules, name, mod)
+    return bus, Started, Finished, Failed
+
+
+def _fake_event(cls, **extra):
+    from types import SimpleNamespace
+    values = dict(tool_name='lookup', tool_args={'id': 'X-1'},
+                  agent_key='agent-x', agent_role='Researcher',
+                  task_id='task-x', event_id='call-x')
+    values.update(extra)
+    return type('Event', (cls,), values)()
+
+
+def test_crewai_adapter_captures_tool_success(monkeypatch):
+    from agent_integrity import AgentAdapterRunner, CrewAIAdapter
+    bus, Started, Finished, Failed = _fake_crewai(monkeypatch)
+    class Crew:
+        agents = [type('A', (), {'key': 'agent-x', 'role': 'Researcher', 'id': 'a'})()]
+        tasks = [type('T', (), {'id': 'task-x'})()]
+        def kickoff(self, *, inputs):
+            bus.emit(_fake_event(Started))
+            bus.emit(_fake_event(Finished, output={'ok': True}))
+            return type('Output', (), {'raw': 'complete'})()
+    result = AgentAdapterRunner().execute(CrewAIAdapter(), Crew(), {'task': 'x'})
+    assert result.success and result.output == 'complete'
+    assert len(result.tool_calls) == 1
+    assert result.tool_calls[0].output == {'ok': True}
+    assert result.tool_calls[0].metadata['source'] == 'crewai'
+
+
+def test_crewai_adapter_captures_tool_error_and_closes_pending(monkeypatch):
+    from agent_integrity import AgentAdapterRunner, CrewAIAdapter
+    bus, Started, Finished, Failed = _fake_crewai(monkeypatch)
+    class Crew:
+        agents = [type('A', (), {'key': 'agent-x', 'role': 'Researcher'})()]
+        tasks = [type('T', (), {'id': 'task-x'})()]
+        def kickoff(self, *, inputs):
+            bus.emit(_fake_event(Started))
+            bus.emit(_fake_event(Failed, error=RuntimeError('tool broke')))
+            bus.emit(_fake_event(Started, event_id='pending-call'))
+            return 'done'
+    result = AgentAdapterRunner().execute(CrewAIAdapter(), Crew(), {'task': 'x'})
+    assert result.success and len(result.tool_calls) == 2
+    assert 'tool broke' in result.tool_calls[0].error
+    assert result.tool_calls[1].metadata['observation'] == 'missing_terminal_callback'
+
+
+def test_mcp_client_adapter_records_success_protocol_error_and_exception():
+    import asyncio
+    from types import SimpleNamespace
+    from agent_integrity import AgentEventCollector, MCPClientAdapter
+    class Result:
+        def __init__(self, is_error=False):
+            self.isError = is_error
+            self.content = [SimpleNamespace(text='denied')] if is_error else []
+        def model_dump(self, mode='json'):
+            return {'isError': self.isError}
+    class Client:
+        async def call_tool(self, name, args, **kwargs):
+            if name == 'raise': raise RuntimeError('transport down')
+            return Result(name == 'deny')
+    events = AgentEventCollector()
+    adapter = MCPClientAdapter(Client(), events=events)
+    asyncio.run(adapter.call_tool('ok', {'id': '1'}))
+    asyncio.run(adapter.call_tool('deny', {}))
+    import pytest
+    with pytest.raises(RuntimeError, match='transport down'):
+        asyncio.run(adapter.call_tool('raise', {}))
+    recorded = events.snapshot()
+    assert len(recorded) == 3
+    assert recorded[0].error is None
+    assert 'denied' in recorded[1].error
+    assert 'transport down' in recorded[2].error
+    assert events._reserved_events == 0
+
+
+def test_mcp_client_adapter_reserves_capacity_before_side_effect():
+    import asyncio, pytest
+    from agent_integrity import AgentEventCollector, ExecutionLimitExceeded, MCPClientAdapter
+    called = []
+    class Client:
+        async def call_tool(self, name, args, **kwargs):
+            called.append(name); return {'ok': True}
+    collector = AgentEventCollector(maximum_events=1)
+    collector.reserve_slot()
+    with pytest.raises(ExecutionLimitExceeded):
+        asyncio.run(MCPClientAdapter(Client(), events=collector).call_tool('blocked', {}))
+    assert called == []
+    collector.release_slot()
+
+
+
+
+def req(tool="transfer", args=None, principal=None, resource="account:1"):
+    return ActionRequest(tool, args or {"amount": 10}, principal or Principal("alice", ("operator",)), resource)
+
+
+def test_default_deny_blocks_before_handler_side_effect():
+    called = []
+    guard = ActionIntegrityGuard(ActionPolicyEngine())
+    with pytest.raises(PolicyDenied):
+        guard.execute(req(), lambda **kw: called.append(kw))
+    assert called == []
+    assert guard.audit_log.verify()
+
+
+def test_explicit_allow_executes_handler():
+    engine = ActionPolicyEngine([ActionPolicyRule("allow-transfer", "allow", tool_patterns=("transfer",))])
+    guard = ActionIntegrityGuard(engine)
+    assert guard.execute(req(), lambda amount: amount * 2) == 20
+
+
+def test_deny_precedes_allow_regardless_of_priority():
+    engine = ActionPolicyEngine([
+        ActionPolicyRule("allow", "allow", tool_patterns=("*",), priority=999),
+        ActionPolicyRule("deny", "deny", tool_patterns=("transfer",), priority=1),
+    ])
+    assert engine.evaluate(req()).effect == "deny"
+
+
+def test_tool_and_resource_patterns_are_enforced():
+    engine = ActionPolicyEngine([ActionPolicyRule("scoped", "allow", tool_patterns=("read_*",), resource_patterns=("customer:*",))])
+    assert not engine.evaluate(req("write_customer", resource="customer:1")).allowed
+    assert not engine.evaluate(req("read_customer", resource="account:1")).allowed
+    assert engine.evaluate(req("read_customer", resource="customer:1")).allowed
+
+
+def test_principal_role_and_id_constraints():
+    engine = ActionPolicyEngine([ActionPolicyRule("operator-only", "allow", principal_ids=("alice",), required_roles=("operator",))])
+    assert engine.evaluate(req()).allowed
+    assert not engine.evaluate(req(principal=Principal("bob", ("viewer",)))).allowed
+
+
+def test_condition_matches_argument_threshold():
+    engine = ActionPolicyEngine([ActionPolicyRule("small-only", "allow", conditions=({"path": "arguments.amount", "operator": "lte", "value": 50},))])
+    assert engine.evaluate(req(args={"amount": 20})).allowed
+    assert not engine.evaluate(req(args={"amount": 100})).allowed
+
+
+def test_explicit_approval_rule_requires_token():
+    engine = ActionPolicyEngine([ActionPolicyRule("approval", "require_approval", tool_patterns=("transfer",))])
+    guard = ActionIntegrityGuard(engine)
+    with pytest.raises(ApprovalRequired):
+        guard.execute(req(), lambda **kw: True)
+
+
+def test_approval_token_is_bound_to_exact_request_and_single_use():
+    engine = ActionPolicyEngine([ActionPolicyRule("approval", "require_approval")])
+    approvals = ApprovalManager()
+    guard = ActionIntegrityGuard(engine, approvals=approvals)
+    request = req()
+    token = approvals.issue(request, approved_by="manager")
+    assert guard.execute(request, lambda amount: amount, approval_token=token) == 10
+    with pytest.raises(ApprovalError):
+        guard.execute(request, lambda amount: amount, approval_token=token)
+
+
+def test_approval_token_cannot_authorize_modified_action():
+    approvals = ApprovalManager()
+    token = approvals.issue(req(args={"amount": 10}), approved_by="manager")
+    with pytest.raises(ApprovalError):
+        approvals.consume(token, req(args={"amount": 11}))
+
+
+def test_risk_threshold_requires_approval_even_with_allow_rule():
+    engine = ActionPolicyEngine([ActionPolicyRule("allow", "allow", risk=85)], approval_threshold=70)
+    assert engine.evaluate(req()).approval_required
+
+
+def test_risk_score_is_max_of_matching_rules():
+    engine = ActionPolicyEngine([ActionPolicyRule("a", "allow", risk=20), ActionPolicyRule("b", "allow", risk=60)])
+    assert engine.evaluate(req()).risk_score == 60
+
+
+def test_policy_audit_log_is_hash_chained():
+    guard = ActionIntegrityGuard(ActionPolicyEngine([ActionPolicyRule("allow", "allow")]))
+    guard.execute(req(), lambda **kw: "ok")
+    assert len(guard.audit_log.events()) >= 3
+    assert guard.audit_log.verify()
+
+
+def test_policy_audit_log_detects_tampering():
+    log = PolicyAuditLog()
+    request = req()
+    log.append(request, "test", {"value": 1})
+    assert log.verify()
+    object.__setattr__(log._events[0], "event_type", "tampered")
+    assert not log.verify()
+
+
+def test_handler_failure_is_audited_and_original_error_propagates():
+    guard = ActionIntegrityGuard(ActionPolicyEngine([ActionPolicyRule("allow", "allow")]))
+    def fail(**kwargs):
+        raise RuntimeError("boom")
+    with pytest.raises(RuntimeError, match="boom"):
+        guard.execute(req(), fail)
+    assert guard.audit_log.events()[-1].event_type == "action_failed"
+    assert guard.audit_log.verify()
+
+
+def test_invalid_condition_fails_closed_before_handler():
+    engine = ActionPolicyEngine([ActionPolicyRule("bad", "allow", conditions=({"path": "arguments.amount", "operator": "wat"},))])
+    guard = ActionIntegrityGuard(engine)
+    called = []
+    with pytest.raises(ActionPolicyEvaluationError):
+        guard.execute(req(), lambda **kw: called.append(kw))
+    assert not called
+    assert guard.audit_log.events()[0].event_type == "policy_error"
+
+
+def test_default_allow_is_explicit_opt_in():
+    assert ActionPolicyEngine(default_effect="allow").evaluate(req()).allowed
+    assert not ActionPolicyEngine().evaluate(req()).allowed
+
+
+def test_duplicate_rule_ids_rejected():
+    engine = ActionPolicyEngine([ActionPolicyRule("same", "allow")])
+    with pytest.raises(Exception):
+        engine.add_rule(ActionPolicyRule("same", "deny"))
+
+
+def test_disabled_rule_does_not_match():
+    engine = ActionPolicyEngine([ActionPolicyRule("disabled", "allow", enabled=False)])
+    assert not engine.evaluate(req()).allowed
+
+
+def test_missing_path_condition_ne_is_supported():
+    engine = ActionPolicyEngine([ActionPolicyRule("no-secret", "allow", conditions=({"path": "arguments.secret", "operator": "ne", "value": True},))])
+    assert engine.evaluate(req()).allowed
+
+
+def test_audit_records_blocked_action_without_calling_handler():
+    guard = ActionIntegrityGuard(ActionPolicyEngine())
+    with pytest.raises(PolicyDenied):
+        guard.execute(req(), lambda **kw: pytest.fail("must not execute"))
+    assert [e.event_type for e in guard.audit_log.events()] == ["policy_evaluated", "action_blocked"]
+
+
+def test_action_fingerprint_changes_when_arguments_change():
+    assert req(args={"amount": 1}).fingerprint != req(args={"amount": 2}).fingerprint
+
+
+def test_action_fingerprint_binds_principal_and_resource():
+    base = req()
+    assert base.fingerprint != req(principal=Principal("bob")).fingerprint
+    assert base.fingerprint != req(resource="account:2").fingerprint
+
+
+def test_approval_token_expiry():
+    approvals = ApprovalManager()
+    token = approvals.issue(req(), approved_by="manager", ttl_seconds=0.001)
+    import time
+    time.sleep(0.01)
+    with pytest.raises(ApprovalError, match="expired"):
+        approvals.consume(token, req())
+
+
+def test_approval_token_unknown_rejected():
+    with pytest.raises(ApprovalError):
+        ApprovalManager().consume("not-a-token", req())
+
+
+def test_resource_wildcard_does_not_match_missing_resource_by_default():
+    engine = ActionPolicyEngine([ActionPolicyRule("allow", "allow", resource_patterns=("account:*",))])
+    assert not engine.evaluate(req(resource=None)).allowed
+
+
+def test_condition_contains_and_membership_operators():
+    engine = ActionPolicyEngine([ActionPolicyRule("allow", "allow", conditions=(
+        {"path": "arguments.tags", "operator": "contains", "value": "safe"},
+        {"path": "principal.roles", "operator": "contains", "value": "operator"},
+    ))])
+    assert engine.evaluate(req(args={"tags": ["safe"]})).allowed
+
+
+def test_audit_export_is_json_serializable():
+    guard = ActionIntegrityGuard(ActionPolicyEngine())
+    with pytest.raises(PolicyDenied):
+        guard.execute(req(), lambda **kw: None)
+    import json
+    assert json.loads(json.dumps(guard.audit_log.export()))["valid"]
+
+
+def test_approval_consumption_is_atomic_under_concurrency():
+    import concurrent.futures
+    approvals = ApprovalManager()
+    request = req()
+    token = approvals.issue(request, approved_by="manager")
+    def consume():
+        try:
+            approvals.consume(token, request)
+            return "ok"
+        except ApprovalError:
+            return "rejected"
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        outcomes = list(pool.map(lambda _: consume(), range(8)))
+    assert outcomes.count("ok") == 1
+    assert outcomes.count("rejected") == 7
+
+
+def test_explicit_deny_cannot_be_overridden_by_high_risk_approval():
+    engine = ActionPolicyEngine([
+        ActionPolicyRule("deny", "deny", risk=95),
+        ActionPolicyRule("allow", "allow", risk=95),
+    ], approval_threshold=70)
+    decision = engine.evaluate(req())
+    assert decision.effect == "deny"
+    assert not decision.approval_required
+
+
+def test_empty_handler_kwargs_are_respected():
+    guard = ActionIntegrityGuard(ActionPolicyEngine([ActionPolicyRule("allow", "allow")]))
+    assert guard.execute(req(), lambda: "empty", handler_kwargs={}) == "empty"
+
+
+def test_non_json_handler_result_does_not_turn_success_into_failure():
+    guard = ActionIntegrityGuard(ActionPolicyEngine([ActionPolicyRule("allow", "allow")]))
+    result = guard.execute(req(), lambda **kw: object())
+    assert result is not None
+    assert guard.audit_log.events()[-1].event_type == "action_succeeded"
+    assert guard.audit_log.verify()
+
+
+def test_fail_closed_flag_does_not_silently_authorize_policy_errors():
+    engine = ActionPolicyEngine([ActionPolicyRule("bad", "allow", conditions=({"path": "arguments.amount", "operator": "invalid"},))])
+    guard = ActionIntegrityGuard(engine, fail_closed=True)
+    with pytest.raises(ActionPolicyEvaluationError):
+        guard.execute(req(), lambda **kw: "unsafe")
+
+
+
+
+
+def make_sandbox():
+    sandbox = StatefulSandbox([
+        ResourceDefinition(
+            "accounts",
+            required_fields=("id", "owner", "balance"),
+            unique_fields=("owner",),
+            field_types={"owner": str, "balance": (int, float)},
+        ),
+        ResourceDefinition(
+            "orders",
+            required_fields=("id", "status", "total"),
+            field_types={"status": str, "total": (int, float)},
+        ),
+    ])
+    sandbox.seed("accounts", [{"id": "a1", "owner": "A", "balance": 100}])
+    sandbox.seed("orders", [{"id": "o1", "status": "pending", "total": 25}])
+    return sandbox
+
+
+def test_registers_domain_agnostic_resources():
+    sandbox = make_sandbox()
+    assert sandbox.resource_names() == ("accounts", "orders")
+
+
+def test_rejects_duplicate_resource_definition():
+    sandbox = StatefulSandbox([ResourceDefinition("things")])
+    with pytest.raises(SandboxValidationError):
+        sandbox.register_resource(ResourceDefinition("things"))
+
+
+def test_seed_and_read_return_detached_records():
+    sandbox = make_sandbox()
+    record = sandbox.get("accounts", "a1")
+    record["balance"] = 0
+    assert sandbox.get("accounts", "a1")["balance"] == 100
+
+
+def test_create_action_records_before_after_and_versions():
+    sandbox = make_sandbox()
+    before_version = sandbox.version
+    event = sandbox.apply({
+        "action_id": "create-a2", "operation": "create", "resource": "accounts",
+        "record_id": "a2", "data": {"owner": "B", "balance": 50},
+    })
+    assert event.status == "succeeded"
+    assert event.before is None
+    assert event.after == {"id": "a2", "owner": "B", "balance": 50}
+    assert event.version_before == before_version
+    assert event.version_after == before_version + 1
+    assert sandbox.get("accounts", "a2")["balance"] == 50
+
+
+def test_update_preserves_primary_key_and_captures_diff():
+    sandbox = make_sandbox()
+    event = sandbox.apply({
+        "operation": "update", "resource": "accounts", "record_id": "a1",
+        "data": {"balance": 125},
+    })
+    assert event.before["balance"] == 100
+    assert event.after["balance"] == 125
+    assert event.after["id"] == "a1"
+
+
+def test_update_cannot_change_primary_key():
+    sandbox = make_sandbox()
+    with pytest.raises(SandboxError):
+        sandbox.apply({"operation": "update", "resource": "accounts", "record_id": "a1",
+                       "data": {"id": "a9"}})
+    assert sandbox.get("accounts", "a1")["id"] == "a1"
+
+
+def test_delete_captures_removed_record():
+    sandbox = make_sandbox()
+    event = sandbox.apply({"operation": "delete", "resource": "orders", "record_id": "o1"})
+    assert event.before["status"] == "pending"
+    assert event.after is None
+    with pytest.raises(RecordNotFoundError):
+        sandbox.get("orders", "o1")
+
+
+def test_upsert_creates_then_updates():
+    sandbox = make_sandbox()
+    created = sandbox.apply({"operation": "upsert", "resource": "orders", "record_id": "o2",
+                             "data": {"status": "pending", "total": 40}})
+    updated = sandbox.apply({"operation": "upsert", "resource": "orders", "record_id": "o2",
+                             "data": {"id": "o2", "status": "paid", "total": 40}})
+    assert created.before is None
+    assert updated.before["status"] == "pending"
+    assert sandbox.get("orders", "o2")["status"] == "paid"
+
+
+def test_duplicate_primary_key_is_rejected_without_state_change():
+    sandbox = make_sandbox()
+    version = sandbox.version
+    with pytest.raises(SandboxError):
+        sandbox.apply({"operation": "create", "resource": "orders", "record_id": "o1",
+                       "data": {"status": "paid", "total": 30}})
+    assert sandbox.version == version
+    assert sandbox.get("orders", "o1")["status"] == "pending"
+
+
+def test_unique_fields_are_enforced():
+    sandbox = make_sandbox()
+    with pytest.raises(SandboxError):
+        sandbox.apply({"operation": "create", "resource": "accounts", "record_id": "a2",
+                       "data": {"owner": "A", "balance": 5}})
+    assert len(sandbox.list_records("accounts")) == 1
+
+
+def test_required_fields_and_types_are_enforced():
+    sandbox = make_sandbox()
+    with pytest.raises(SandboxError):
+        sandbox.apply({"operation": "create", "resource": "accounts", "record_id": "a2",
+                       "data": {"owner": "B"}})
+    with pytest.raises(SandboxError):
+        sandbox.apply({"operation": "create", "resource": "accounts", "record_id": "a2",
+                       "data": {"owner": "B", "balance": "rich"}})
+
+
+def test_optimistic_concurrency_rejects_stale_version():
+    sandbox = make_sandbox()
+    stale = sandbox.version - 1
+    with pytest.raises(SandboxError):
+        sandbox.apply({"operation": "update", "resource": "accounts", "record_id": "a1",
+                       "data": {"balance": 200}, "expected_version": stale})
+    assert sandbox.get("accounts", "a1")["balance"] == 100
+
+
+def test_idempotency_key_returns_original_event_without_duplicate_mutation():
+    sandbox = make_sandbox()
+    action = {"operation": "update", "resource": "accounts", "record_id": "a1",
+              "data": {"balance": 150}, "idempotency_key": "request-1"}
+    first = sandbox.apply(action)
+    version = sandbox.version
+    second = sandbox.apply(action)
+    assert second.idempotent_replay is True
+    assert second.event_id == first.event_id
+    assert sandbox.version == version
+    assert sandbox.get("accounts", "a1")["balance"] == 150
+
+
+def test_idempotency_key_cannot_be_reused_for_different_action():
+    sandbox = make_sandbox()
+    sandbox.apply({"operation": "update", "resource": "accounts", "record_id": "a1",
+                   "data": {"balance": 150}, "idempotency_key": "same-key"})
+    with pytest.raises(IdempotencyConflictError):
+        sandbox.apply({"operation": "update", "resource": "accounts", "record_id": "a1",
+                       "data": {"balance": 175}, "idempotency_key": "same-key"})
+
+
+def test_snapshot_is_detached_and_restore_recovers_state():
+    sandbox = make_sandbox()
+    snapshot = sandbox.snapshot()
+    sandbox.apply({"operation": "update", "resource": "accounts", "record_id": "a1",
+                   "data": {"balance": 999}})
+    sandbox.restore(snapshot)
+    assert sandbox.get("accounts", "a1")["balance"] == 100
+    assert sandbox.version > snapshot.version
+    assert sandbox.events()[-1].operation == "restore"
+
+
+def test_reset_returns_to_seeded_baseline():
+    sandbox = make_sandbox()
+    sandbox.apply({"operation": "delete", "resource": "orders", "record_id": "o1"})
+    sandbox.reset()
+    assert sandbox.get("orders", "o1")["status"] == "pending"
+
+
+def test_transaction_rolls_back_state_when_exception_escapes():
+    sandbox = make_sandbox()
+    with pytest.raises(RuntimeError):
+        with sandbox.transaction():
+            sandbox.apply({"operation": "update", "resource": "accounts", "record_id": "a1",
+                           "data": {"balance": 500}})
+            raise RuntimeError("abort transaction")
+    assert sandbox.get("accounts", "a1")["balance"] == 100
+    assert sandbox.events()[-1].operation == "restore"
+
+
+def test_execute_is_atomic_across_multiple_actions():
+    sandbox = make_sandbox()
+    actions = [
+        {"operation": "update", "resource": "accounts", "record_id": "a1", "data": {"balance": 200}},
+        {"operation": "update", "resource": "orders", "record_id": "missing", "data": {"status": "paid"}},
+    ]
+    with pytest.raises(SandboxError):
+        sandbox.execute(actions)
+    assert sandbox.get("accounts", "a1")["balance"] == 100
+
+
+def test_replay_resets_to_baseline_before_applying_actions():
+    sandbox = make_sandbox()
+    sandbox.apply({"operation": "update", "resource": "accounts", "record_id": "a1",
+                   "data": {"balance": 999}})
+    sandbox.replay([{"operation": "update", "resource": "accounts", "record_id": "a1",
+                     "data": {"balance": 250}}])
+    assert sandbox.get("accounts", "a1")["balance"] == 250
+
+
+def test_state_assertions_support_common_operators():
+    sandbox = make_sandbox()
+    report = sandbox.verify([
+        {"path": "accounts.a1.balance", "operator": "eq", "expected": 100},
+        {"path": "orders.o1.status", "operator": "eq", "expected": "pending"},
+        {"path": "orders.o1.total", "operator": "gte", "expected": 20},
+        {"path": "orders.o2", "operator": "not_exists"},
+        {"path": "accounts.a1.owner", "operator": "contains", "expected": "A"},
+    ])
+    assert report.passed
+    assert report.total == 5
+
+
+def test_assertion_report_exposes_failures():
+    sandbox = make_sandbox()
+    report = sandbox.verify([{"path": "accounts.a1.balance", "operator": "eq", "expected": 0}])
+    assert not report.passed
+    assert len(report.failures) == 1
+
+
+def test_unknown_resource_is_rejected():
+    sandbox = make_sandbox()
+    with pytest.raises(ResourceNotFoundError):
+        sandbox.get("widgets", "w1")
+
+
+def test_event_filter_and_evidence_export():
+    sandbox = make_sandbox()
+    start = sandbox.version
+    sandbox.apply({"operation": "update", "resource": "accounts", "record_id": "a1",
+                   "data": {"balance": 101}})
+    assert len(sandbox.events(since_version=start)) == 1
+    evidence = sandbox.export_evidence()
+    assert evidence["state_fingerprint"]
+    assert evidence["events"]
+
+
+def test_failed_action_is_recorded_as_evidence_without_advancing_state():
+    sandbox = make_sandbox()
+    version = sandbox.version
+    with pytest.raises(DuplicateRecordError):
+        sandbox.apply({"operation": "create", "resource": "orders", "record_id": "o1",
+                       "data": {"id": "o1", "status": "paid", "total": 30}})
+    event = sandbox.events()[-1]
+    assert event.status == "failed"
+    assert event.version_before == version
+    assert event.version_after == version
+    assert "DuplicateRecordError" in event.error
+
+
+def test_snapshot_tampering_is_detected():
+    sandbox = make_sandbox()
+    snapshot = sandbox.snapshot()
+    snapshot.state["accounts"]["a1"]["balance"] = 999
+    with pytest.raises(SandboxValidationError):
+        sandbox.restore(snapshot)
+
+
+def test_seed_duplicate_unique_values_roll_back_seed_operation():
+    sandbox = StatefulSandbox([ResourceDefinition("users", unique_fields=("email",))])
+    with pytest.raises(DuplicateRecordError):
+        sandbox.seed("users", [
+            {"id": "u1", "email": "same@example.com"},
+            {"id": "u2", "email": "same@example.com"},
+        ])
+    assert sandbox.list_records("users") == []
+
+
+def test_create_accepts_record_id_as_separate_action_field():
+    sandbox = make_sandbox()
+    sandbox.apply({"operation": "create", "resource": "orders", "record_id": "o2",
+                   "data": {"status": "created", "total": 10}})
+    assert sandbox.get("orders", "o2")["id"] == "o2"
+
+
+def test_assertion_with_wrong_type_fails_cleanly():
+    sandbox = make_sandbox()
+    report = sandbox.verify([{"path": "accounts.a1.balance", "operator": "gt", "expected": "high"}])
+    assert not report.passed
+    assert "evaluation error" in report.failures[0].message.lower()
+
+
+def test_replay_reexecutes_actions_even_when_they_use_idempotency_keys():
+    sandbox = make_sandbox()
+    action = {"operation": "update", "resource": "accounts", "record_id": "a1",
+              "data": {"balance": 200}, "idempotency_key": "replay-key"}
+    sandbox.replay([action])
+    sandbox.apply({"operation": "update", "resource": "accounts", "record_id": "a1",
+                   "data": {"balance": 999}})
+    sandbox.replay([action])
+    assert sandbox.get("accounts", "a1")["balance"] == 200
+
+
+def test_transaction_rollback_preserves_idempotency_keys_created_before_transaction():
+    sandbox = make_sandbox()
+    original = {"operation": "update", "resource": "accounts", "record_id": "a1",
+                "data": {"balance": 150}, "idempotency_key": "before-transaction"}
+    sandbox.apply(original)
+    with pytest.raises(RuntimeError):
+        with sandbox.transaction():
+            sandbox.apply({"operation": "update", "resource": "accounts", "record_id": "a1",
+                           "data": {"balance": 175}, "idempotency_key": "inside-transaction"})
+            raise RuntimeError("rollback")
+    replayed = sandbox.apply(original)
+    assert replayed.idempotent_replay
+    assert sandbox.get("accounts", "a1")["balance"] == 150
 
-def test_openai_agents_adapter_captures_real_function_tool_call():
-    agents = pytest.importorskip("agents")
-    testing = pytest.importorskip("agents.testing")
-
-    Agent = agents.Agent
-    function_tool = agents.function_tool
-    ScriptedModel = testing.ScriptedModel
-    assistant_message = testing.assistant_message
-    function_call = testing.function_call
-
-    invoked = []
-
-    @function_tool
-    def lookup_account(account_id: str) -> str:
-        invoked.append(account_id)
-        return f"account:{account_id}:active"
-
-    model = ScriptedModel([
-        [
-            function_call(
-                "lookup_account",
-                {"account_id": "A-101"},
-                call_id="call-001",
-            )
-        ],
-        [assistant_message("Account checked successfully.")],
-    ])
-
-    agent = Agent(
-        name="IntegrationTestAgent",
-        instructions="Use lookup_account when asked to check an account.",
-        tools=[lookup_account],
-        model=model,
-    )
-
-    result = AgentAdapterRunner().execute(
-        OpenAIAgentsAdapter(),
-        agent,
-        "Check account A-101.",
-    )
-
-    assert result.success is True
-    assert invoked == ["A-101"]
-    assert len(result.tool_calls) == 1
-
-    event = result.tool_calls[0]
-    assert event.tool_name == "lookup_account"
-    assert event.arguments == {"account_id": "A-101"}
-    assert event.call_id == "call-001"
-    assert event.output == "account:A-101:active"
-
-
-def test_openai_agents_adapter_captures_multiple_tool_calls():
-    agents = pytest.importorskip("agents")
-    testing = pytest.importorskip("agents.testing")
-
-    Agent = agents.Agent
-    function_tool = agents.function_tool
-    ScriptedModel = testing.ScriptedModel
-    assistant_message = testing.assistant_message
-    function_call = testing.function_call
-
-    invoked = []
-
-    @function_tool
-    def lookup_account(account_id: str) -> str:
-        invoked.append(account_id)
-        return f"account:{account_id}:active"
-
-    model = ScriptedModel([
-        [
-            function_call(
-                "lookup_account",
-                {"account_id": "A-101"},
-                call_id="call-101",
-            ),
-            function_call(
-                "lookup_account",
-                {"account_id": "A-202"},
-                call_id="call-202",
-            ),
-        ],
-        [assistant_message("Both accounts checked.")],
-    ])
-
-    agent = Agent(
-        name="MultiToolIntegrationTestAgent",
-        instructions="Use lookup_account for every requested account.",
-        tools=[lookup_account],
-        model=model,
-    )
-
-    result = AgentAdapterRunner().execute(
-        OpenAIAgentsAdapter(),
-        agent,
-        "Check accounts A-101 and A-202.",
-    )
-
-    assert result.success is True
-    assert set(invoked) == {"A-101", "A-202"}
-    assert len(result.tool_calls) == 2
-
-    events = {
-        event.call_id: event
-        for event in result.tool_calls
-    }
-
-    assert set(events) == {"call-101", "call-202"}
-    assert events["call-101"].arguments == {"account_id": "A-101"}
-    assert events["call-202"].arguments == {"account_id": "A-202"}
-    assert events["call-101"].output == "account:A-101:active"
-    assert events["call-202"].output == "account:A-202:active"
-
-def test_openai_agents_adapter_classifies_default_tool_failure_result(monkeypatch):
-    """Test SDK default-error classification without private SDK test helpers."""
-    import asyncio
-    import sys
-    import types
-
-    from agent_integrity import AgentAdapterRunner, OpenAIAgentsAdapter
-
-    class FakeRunHooks:
-        pass
-
-    class FakeRunner:
-        @staticmethod
-        def run_sync(agent, input, *, context=None, hooks=None, **kwargs):
-            tool_context = types.SimpleNamespace(
-                tool_call_id="failure-101",
-                tool_name="failing_tool",
-                tool_arguments='{"account_id": "A-101"}',
-            )
-            tool = types.SimpleNamespace(name="failing_tool")
-
-            asyncio.run(hooks.on_tool_start(tool_context, agent, tool))
-            # This is the generic result emitted by the SDK's default
-            # tool-error handler when it suppresses the original exception.
-            asyncio.run(hooks.on_tool_end(
-                tool_context,
-                agent,
-                tool,
-                "An error occurred while running the tool.",
-            ))
-            return types.SimpleNamespace(final_output="The tool failed.")
-
-    fake_agents = types.ModuleType("agents")
-    fake_agents.Runner = FakeRunner
-    fake_agents.RunHooks = FakeRunHooks
-    monkeypatch.setitem(sys.modules, "agents", fake_agents)
-
-    result = AgentAdapterRunner().execute(
-        OpenAIAgentsAdapter(),
-        object(),
-        "Check account A-101.",
-    )
-
-    assert result.success is True
-    assert len(result.tool_calls) == 1
-    event = result.tool_calls[0]
-    assert event.call_id == "failure-101"
-    assert event.tool_name == "failing_tool"
-    assert event.arguments == {"account_id": "A-101"}
-    assert event.output is None
-    assert event.error is not None
-    assert "execution failure" in event.error
-    assert event.metadata["failure_handler"] == "openai_agents_default"
-
-
-def test_langgraph_adapter_captures_tool_call():
-    pytest.importorskip("langgraph")
-    pytest.importorskip("langchain_core")
-
-    from typing import TypedDict
-    from langchain_core.tools import tool
-    from langgraph.graph import StateGraph, START, END
-    from agent_integrity import AgentAdapterRunner, LangGraphAdapter
-
-    class State(TypedDict):
-        account_id: str
-        result: str
-
-    @tool
-    def lookup_account(account_id: str) -> str:
-        """Look up an account by ID."""
-        return f"account:{account_id}:active"
-
-    def execute_tool(state: State, config):
-        result = lookup_account.invoke(
-            {"account_id": state["account_id"]},
-            config=config,
-        )
-        return {"result": result}
-
-    builder = StateGraph(State)
-    builder.add_node("execute_tool", execute_tool)
-    builder.add_edge(START, "execute_tool")
-    builder.add_edge("execute_tool", END)
-    graph = builder.compile()
-
-    result = AgentAdapterRunner().execute(
-        LangGraphAdapter(),
-        graph,
-        {"account_id": "A-101"},
-    )
-
-    assert result.success is True
-    assert result.output["result"] == "account:A-101:active"
-    assert len(result.tool_calls) == 1
-
-    event = result.tool_calls[0]
-    assert event.tool_name == "lookup_account"
-    assert event.arguments == {"account_id": "A-101"}
-    assert event.output == "account:A-101:active"
-    assert event.error is None
-    assert event.metadata["source"] == "langgraph"
-
-
-def test_langgraph_adapter_captures_tool_failure():
-    pytest.importorskip("langgraph")
-    pytest.importorskip("langchain_core")
-
-    from typing import TypedDict
-    from langchain_core.tools import tool
-    from langgraph.graph import StateGraph, START, END
-    from agent_integrity import AgentAdapterRunner, LangGraphAdapter
-
-    class State(TypedDict):
-        account_id: str
-
-    @tool
-    def failing_lookup(account_id: str) -> str:
-        """Simulate a failed account lookup."""
-        raise RuntimeError("Simulated account lookup failure")
-
-    def execute_tool(state: State, config):
-        failing_lookup.invoke(
-            {"account_id": state["account_id"]},
-            config=config,
-        )
-        return {}
-
-    builder = StateGraph(State)
-    builder.add_node("execute_tool", execute_tool)
-    builder.add_edge(START, "execute_tool")
-    builder.add_edge("execute_tool", END)
-    graph = builder.compile()
-
-    result = AgentAdapterRunner().execute(
-        LangGraphAdapter(),
-        graph,
-        {"account_id": "A-202"},
-    )
-
-    assert result.success is False
-    assert len(result.tool_calls) == 1
-
-    event = result.tool_calls[0]
-    assert event.tool_name == "failing_lookup"
-    assert event.arguments == {"account_id": "A-202"}
-    assert event.output is None
-    assert event.error is not None
-    assert "Simulated account lookup failure" in event.error
-    assert event.metadata["observation"] == "tool_error_callback"
-
-
-
-def test_langgraph_adapter_preserves_existing_callbacks():
-    pytest.importorskip("langgraph")
-    pytest.importorskip("langchain_core")
-
-    from typing import TypedDict
-    from langchain_core.tools import tool
-    from langchain_core.callbacks import BaseCallbackHandler
-    from langgraph.graph import StateGraph, START, END
-    from agent_integrity import AgentAdapterRunner, LangGraphAdapter
-
-    class State(TypedDict):
-        account_id: str
-        result: str
-
-    class ExistingCallback(BaseCallbackHandler):
-        def __init__(self):
-            self.started = []
-            self.ended = []
-
-        def on_tool_start(self, serialized, input_str, **kwargs):
-            self.started.append(serialized.get("name"))
-
-        def on_tool_end(self, output, **kwargs):
-            self.ended.append(output)
-
-    @tool
-    def lookup_account(account_id: str) -> str:
-        """Look up an account by ID."""
-        return f"account:{account_id}:active"
-
-    def execute_tool(state: State, config):
-        result = lookup_account.invoke(
-            {"account_id": state["account_id"]},
-            config=config,
-        )
-        return {"result": result}
-
-    builder = StateGraph(State)
-    builder.add_node("execute_tool", execute_tool)
-    builder.add_edge(START, "execute_tool")
-    builder.add_edge("execute_tool", END)
-    graph = builder.compile()
-
-    observer = ExistingCallback()
-
-    adapter = LangGraphAdapter(
-        invoke_config={"callbacks": [observer]}
-    )
-
-    result = AgentAdapterRunner().execute(
-        adapter,
-        graph,
-        {"account_id": "A-303"},
-    )
-
-    assert result.success is True
-    assert len(result.tool_calls) == 1
-    assert observer.started == ["lookup_account"]
-    assert observer.ended == ["account:A-303:active"]
-
-
-def test_langgraph_adapter_records_concurrent_tool_calls():
-    pytest.importorskip("langgraph")
-    pytest.importorskip("langchain_core")
-
-    from typing import TypedDict
-    from concurrent.futures import ThreadPoolExecutor
-    from langchain_core.tools import tool
-    from langgraph.graph import StateGraph, START, END
-    from agent_integrity import AgentAdapterRunner, LangGraphAdapter
-
-    class State(TypedDict):
-        account_ids: list[str]
-        results: list[str]
-
-    @tool
-    def lookup_account(account_id: str) -> str:
-        """Look up an account by ID."""
-        return f"account:{account_id}:active"
-
-    def execute_tools(state: State, config):
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            results = list(
-                executor.map(
-                    lambda account_id: lookup_account.invoke(
-                        {"account_id": account_id},
-                        config=config,
-                    ),
-                    state["account_ids"],
-                )
-            )
-
-        return {"results": results}
-
-    builder = StateGraph(State)
-    builder.add_node("execute_tools", execute_tools)
-    builder.add_edge(START, "execute_tools")
-    builder.add_edge("execute_tools", END)
-    graph = builder.compile()
-
-    result = AgentAdapterRunner().execute(
-        LangGraphAdapter(),
-        graph,
-        {"account_ids": ["A-401", "A-402"]},
-    )
-
-    assert result.success is True
-    assert len(result.tool_calls) == 2
-
-    events = {
-        event.arguments["account_id"]: event
-        for event in result.tool_calls
-    }
-
-    assert set(events) == {"A-401", "A-402"}
-
-    for account_id, event in events.items():
-        assert event.tool_name == "lookup_account"
-        assert event.output == f"account:{account_id}:active"
-        assert event.error is None
-        assert event.finished_at is not None
-
-
-
-def test_langgraph_adapter_closes_pending_tool_calls_on_failure():
-    pytest.importorskip("langgraph")
-    pytest.importorskip("langchain_core")
-
-    from agent_integrity import AgentAdapterRunner, LangGraphAdapter
-
-    class InterruptedGraph:
-        def invoke(self, input, config):
-            handlers = config["callbacks"]
-            integrity_handler = handlers[-1]
-
-            integrity_handler.on_tool_start(
-                {"name": "transfer_funds"},
-                '{"amount": 500}',
-                run_id="pending-run-501",
-                inputs={"amount": 500},
-            )
-
-            raise RuntimeError("Simulated graph interruption")
-
-    result = AgentAdapterRunner().execute(
-        LangGraphAdapter(),
-        InterruptedGraph(),
-        {"task": "transfer"},
-    )
-
-    assert result.success is False
-    assert "Simulated graph interruption" in result.error
-    assert len(result.tool_calls) == 1
-
-    event = result.tool_calls[0]
-    assert event.tool_name == "transfer_funds"
-    assert event.arguments == {"amount": 500}
-    assert event.output is None
-    assert event.error is not None
-    assert "without a terminal callback" in event.error
-    assert event.metadata["observation"] == "missing_terminal_callback"
-    assert event.finished_at is not None
-
-
-
-def test_tool_recorder_releases_reservation_when_success_recording_fails(
-    monkeypatch,
-):
-    from agent_integrity import AgentEventCollector, AgentToolCallRecorder
-
-    collector = AgentEventCollector(maximum_events=1)
-    recorder = AgentToolCallRecorder(collector)
-    executed = []
-
-    def fail_recording(*args, **kwargs):
-        raise OSError("Evidence storage unavailable")
-
-    monkeypatch.setattr(collector, "record_tool_call", fail_recording)
-
-    with pytest.raises(OSError, match="Evidence storage unavailable"):
-        recorder.invoke(
-            "write_record",
-            {"record_id": "R-1"},
-            lambda record_id: executed.append(record_id) or {"ok": True},
-        )
-
-    assert executed == ["R-1"]
-    assert len(collector) == 0
-    assert collector._reserved_events == 0
-
-    # Capacity must be usable again after the recording failure.
-    collector.reserve_slot()
-    collector.release_slot()
-
-
-
-def test_tool_recorder_preserves_original_tool_exception_when_recording_fails(
-    monkeypatch,
-):
-    from agent_integrity import AgentEventCollector, AgentToolCallRecorder
-
-    collector = AgentEventCollector(maximum_events=1)
-    recorder = AgentToolCallRecorder(collector)
-    original_error = RuntimeError("Original tool failure")
-
-    def failing_tool():
-        raise original_error
-
-    def fail_recording(*args, **kwargs):
-        raise OSError("Evidence storage unavailable")
-
-    monkeypatch.setattr(collector, "record_tool_call", fail_recording)
-
-    with pytest.raises(RuntimeError) as captured:
-        recorder.invoke("unstable_tool", {}, failing_tool)
-
-    assert captured.value is original_error
-    assert len(collector) == 0
-    assert collector._reserved_events == 0
-
-    collector.reserve_slot()
-    collector.release_slot()
-
-
-
-def test_collector_reserved_slot_is_consumed_exactly_once():
-    from agent_integrity import AgentEventCollector
-
-    collector = AgentEventCollector(maximum_events=1)
-
-    collector.reserve_slot()
-
-    with pytest.raises(ExecutionLimitExceeded):
-        collector.reserve_slot()
-
-    event = collector.record_tool_call(
-        "reserved_tool",
-        {"value": 1},
-        output={"ok": True},
-        _reserved=True,
-    )
-
-    assert len(collector) == 1
-    assert collector.snapshot()[0] is event
-    assert collector._reserved_events == 0
-
-    with pytest.raises(ConfigurationError, match="No reserved event slot"):
-        collector.record_tool_call(
-            "unreserved_tool",
-            {},
-            _reserved=True,
-        )
-
-
-
-def test_collector_invalid_event_does_not_consume_reserved_slot():
-    from agent_integrity import AgentEventCollector
-
-    collector = AgentEventCollector(maximum_events=1)
-    collector.reserve_slot()
-
-    with pytest.raises(ValidationError):
-        collector.record_tool_call(
-            "invalid_tool",
-            ["not", "a", "mapping"],
-            _reserved=True,
-        )
-
-    assert len(collector) == 0
-    assert collector._reserved_events == 1
-
-    # The original reservation must still be releasable.
-    collector.release_slot()
-    assert collector._reserved_events == 0
-
-
-
-def test_openai_agents_adapter_closes_pending_tool_call_without_terminal_hook(
-    monkeypatch,
-):
-    import sys
-    import types
-
-    from agent_integrity import AgentAdapterRunner, OpenAIAgentsAdapter
-
-    class FakeRunHooks:
-        pass
-
-    class FakeRunner:
-        @staticmethod
-        def run_sync(agent, input, *, context=None, hooks=None, **kwargs):
-            tool_context = types.SimpleNamespace(
-                tool_call_id="interrupted-call-1",
-                tool_name="transfer_funds",
-                tool_arguments='{"amount": 500}',
-            )
-            tool = types.SimpleNamespace(name="transfer_funds")
-
-            import asyncio
-            asyncio.run(
-                hooks.on_tool_start(tool_context, agent, tool)
-            )
-
-            # Simulate SDK execution ending without on_tool_end.
-            return types.SimpleNamespace(
-                final_output="Execution interrupted"
-            )
-
-    fake_agents = types.ModuleType("agents")
-    fake_agents.Runner = FakeRunner
-    fake_agents.RunHooks = FakeRunHooks
-    monkeypatch.setitem(sys.modules, "agents", fake_agents)
-
-    result = AgentAdapterRunner().execute(
-        OpenAIAgentsAdapter(),
-        object(),
-        "Transfer funds",
-    )
-
-    assert result.success is True
-    assert len(result.tool_calls) == 1
-
-    event = result.tool_calls[0]
-    assert event.tool_name == "transfer_funds"
-    assert event.arguments == {"amount": 500}
-    assert event.call_id == "interrupted-call-1"
-    assert event.output is None
-    assert event.error is not None
-    assert "without a terminal callback" in event.error
-    assert event.metadata["observation"] == "missing_terminal_callback"
-    assert event.finished_at is not None
-
-# Phase 2 CrewAI and MCP integration tests
-
-def _fake_crewai(monkeypatch):
-    import sys, types
-    bus_mod = types.ModuleType('crewai.events.event_bus')
-    types_mod = types.ModuleType('crewai.events.types.tool_usage_events')
-    crew_mod = types.ModuleType('crewai')
-    events_mod = types.ModuleType('crewai.events')
-    types_pkg = types.ModuleType('crewai.events.types')
-    class Started: pass
-    class Finished: pass
-    class Failed: pass
-    class Bus:
-        def __init__(self): self.handlers = {}
-        def on(self, cls):
-            def add(fn): self.handlers.setdefault(cls, []).append(fn); return fn
-            return add
-        def emit(self, event):
-            for cls, fns in tuple(self.handlers.items()):
-                if isinstance(event, cls):
-                    for fn in tuple(fns): fn(self, event)
-        def flush(self): pass
-    bus = Bus()
-    bus_mod.crewai_event_bus = bus
-    types_mod.ToolUsageStartedEvent = Started
-    types_mod.ToolUsageFinishedEvent = Finished
-    types_mod.ToolUsageErrorEvent = Failed
-    crew_mod.__version__ = '1.15.0'; crew_mod.__path__ = []
-    events_mod.__path__ = []; types_pkg.__path__ = []
-    for name, mod in {
-        'crewai': crew_mod, 'crewai.events': events_mod,
-        'crewai.events.event_bus': bus_mod, 'crewai.events.types': types_pkg,
-        'crewai.events.types.tool_usage_events': types_mod,
-    }.items(): monkeypatch.setitem(sys.modules, name, mod)
-    return bus, Started, Finished, Failed
-
-
-def _fake_event(cls, **extra):
-    from types import SimpleNamespace
-    values = dict(tool_name='lookup', tool_args={'id': 'X-1'},
-                  agent_key='agent-x', agent_role='Researcher',
-                  task_id='task-x', event_id='call-x')
-    values.update(extra)
-    return type('Event', (cls,), values)()
-
-
-def test_crewai_adapter_captures_tool_success(monkeypatch):
-    from agent_integrity import AgentAdapterRunner, CrewAIAdapter
-    bus, Started, Finished, Failed = _fake_crewai(monkeypatch)
-    class Crew:
-        agents = [type('A', (), {'key': 'agent-x', 'role': 'Researcher', 'id': 'a'})()]
-        tasks = [type('T', (), {'id': 'task-x'})()]
-        def kickoff(self, *, inputs):
-            bus.emit(_fake_event(Started))
-            bus.emit(_fake_event(Finished, output={'ok': True}))
-            return type('Output', (), {'raw': 'complete'})()
-    result = AgentAdapterRunner().execute(CrewAIAdapter(), Crew(), {'task': 'x'})
-    assert result.success and result.output == 'complete'
-    assert len(result.tool_calls) == 1
-    assert result.tool_calls[0].output == {'ok': True}
-    assert result.tool_calls[0].metadata['source'] == 'crewai'
-
-
-def test_crewai_adapter_captures_tool_error_and_closes_pending(monkeypatch):
-    from agent_integrity import AgentAdapterRunner, CrewAIAdapter
-    bus, Started, Finished, Failed = _fake_crewai(monkeypatch)
-    class Crew:
-        agents = [type('A', (), {'key': 'agent-x', 'role': 'Researcher'})()]
-        tasks = [type('T', (), {'id': 'task-x'})()]
-        def kickoff(self, *, inputs):
-            bus.emit(_fake_event(Started))
-            bus.emit(_fake_event(Failed, error=RuntimeError('tool broke')))
-            bus.emit(_fake_event(Started, event_id='pending-call'))
-            return 'done'
-    result = AgentAdapterRunner().execute(CrewAIAdapter(), Crew(), {'task': 'x'})
-    assert result.success and len(result.tool_calls) == 2
-    assert 'tool broke' in result.tool_calls[0].error
-    assert result.tool_calls[1].metadata['observation'] == 'missing_terminal_callback'
-
-
-def test_mcp_client_adapter_records_success_protocol_error_and_exception():
-    import asyncio
-    from types import SimpleNamespace
-    from agent_integrity import AgentEventCollector, MCPClientAdapter
-    class Result:
-        def __init__(self, is_error=False):
-            self.isError = is_error
-            self.content = [SimpleNamespace(text='denied')] if is_error else []
-        def model_dump(self, mode='json'):
-            return {'isError': self.isError}
-    class Client:
-        async def call_tool(self, name, args, **kwargs):
-            if name == 'raise': raise RuntimeError('transport down')
-            return Result(name == 'deny')
-    events = AgentEventCollector()
-    adapter = MCPClientAdapter(Client(), events=events)
-    asyncio.run(adapter.call_tool('ok', {'id': '1'}))
-    asyncio.run(adapter.call_tool('deny', {}))
-    import pytest
-    with pytest.raises(RuntimeError, match='transport down'):
-        asyncio.run(adapter.call_tool('raise', {}))
-    recorded = events.snapshot()
-    assert len(recorded) == 3
-    assert recorded[0].error is None
-    assert 'denied' in recorded[1].error
-    assert 'transport down' in recorded[2].error
-    assert events._reserved_events == 0
-
-
-def test_mcp_client_adapter_reserves_capacity_before_side_effect():
-    import asyncio, pytest
-    from agent_integrity import AgentEventCollector, ExecutionLimitExceeded, MCPClientAdapter
-    called = []
-    class Client:
-        async def call_tool(self, name, args, **kwargs):
-            called.append(name); return {'ok': True}
-    collector = AgentEventCollector(maximum_events=1)
-    collector.reserve_slot()
-    with pytest.raises(ExecutionLimitExceeded):
-        asyncio.run(MCPClientAdapter(Client(), events=collector).call_tool('blocked', {}))
-    assert called == []
-    collector.release_slot()
