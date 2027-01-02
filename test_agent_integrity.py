@@ -7651,3 +7651,358 @@ def test_phase9_cli_invalid_report_returns_configuration_error_code(tmp_path, ca
     assert agent_integrity_main(["release-gate", "evaluate", "--junit", str(junit), "--output", str(report)]) == 2
     assert "ERROR:" in capsys.readouterr().out
     assert not report.exists()
+
+
+
+
+# ============================================================================
+# PHASE 10 — SAAS CONTROL PLANE TESTS
+# ============================================================================
+
+def _phase10_client(tmp_path, monthly_limit=5):
+    from fastapi.testclient import TestClient
+    from agent_integrity import SaaSSettings, create_saas_app
+
+    app = create_saas_app(SaaSSettings(
+        database_url=f"sqlite:///{tmp_path / 'phase10.db'}",
+        admin_token="test-admin-token-with-more-than-24-chars",
+        key_pepper="test-key-pepper-with-more-than-24-chars",
+        default_monthly_run_limit=monthly_limit,
+    ))
+    return TestClient(app)
+
+
+def _phase10_create_tenant(client, monthly_limit=5):
+    headers = {
+        "x-ai-admin-token": "test-admin-token-with-more-than-24-chars"
+    }
+    response = client.post(
+        "/v1/admin/organizations",
+        headers=headers,
+        json={
+            "name": "Test Organization",
+            "slug": "test-organization",
+            "monthly_run_limit": monthly_limit,
+        },
+    )
+    assert response.status_code == 200
+    organization = response.json()
+
+    response = client.post(
+        f"/v1/admin/organizations/{organization['id']}/keys",
+        headers=headers,
+        json={"name": "CI test key"},
+    )
+    assert response.status_code == 200
+    return organization, response.json()["api_key"]
+
+
+def test_phase10_health_endpoint(tmp_path):
+    client = _phase10_client(tmp_path)
+    response = client.get("/health")
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"
+
+
+def test_phase10_admin_authentication_is_required(tmp_path):
+    client = _phase10_client(tmp_path)
+    response = client.post(
+        "/v1/admin/organizations",
+        json={"name": "Example Org", "slug": "example-org"},
+    )
+    assert response.status_code == 401
+
+
+def test_phase10_create_organization_and_api_key(tmp_path):
+    client = _phase10_client(tmp_path)
+    organization, api_key = _phase10_create_tenant(client)
+
+    assert organization["slug"] == "test-organization"
+    assert organization["status"] == "active"
+    assert api_key.startswith("aik_")
+
+
+def test_phase10_duplicate_organization_slug_rejected(tmp_path):
+    client = _phase10_client(tmp_path)
+    _phase10_create_tenant(client)
+
+    response = client.post(
+        "/v1/admin/organizations",
+        headers={
+            "x-ai-admin-token": "test-admin-token-with-more-than-24-chars"
+        },
+        json={
+            "name": "Duplicate Organization",
+            "slug": "test-organization",
+        },
+    )
+    assert response.status_code == 409
+
+
+def test_phase10_api_key_authentication(tmp_path):
+    client = _phase10_client(tmp_path)
+    organization, api_key = _phase10_create_tenant(client)
+
+    response = client.get(
+        "/v1/organization",
+        headers={"Authorization": f"Bearer {api_key}"},
+    )
+    assert response.status_code == 200
+    assert response.json()["id"] == organization["id"]
+
+
+def test_phase10_invalid_api_key_rejected(tmp_path):
+    client = _phase10_client(tmp_path)
+    response = client.get(
+        "/v1/organization",
+        headers={"Authorization": "Bearer aik_invalid.invalid"},
+    )
+    assert response.status_code == 401
+
+
+def test_phase10_run_lifecycle(tmp_path):
+    client = _phase10_client(tmp_path)
+    organization, api_key = _phase10_create_tenant(client)
+    headers = {"Authorization": f"Bearer {api_key}"}
+
+    started = client.post(
+        "/v1/runs",
+        headers=headers,
+        json={
+            "run_id": "external-run-001",
+            "framework": "custom",
+            "input": {"question": "hello"},
+            "metadata": {"environment": "test"},
+        },
+    )
+    assert started.status_code == 200
+    run = started.json()
+    assert run["status"] == "running"
+    assert run["idempotent_replay"] is False
+
+    completed = client.post(
+        f"/v1/runs/{run['id']}/complete",
+        headers=headers,
+        json={"status": "completed", "result": {"answer": "world"}},
+    )
+    assert completed.status_code == 200
+    assert completed.json()["status"] == "completed"
+
+
+def test_phase10_run_start_is_idempotent(tmp_path):
+    client = _phase10_client(tmp_path)
+    _, api_key = _phase10_create_tenant(client)
+    headers = {"Authorization": f"Bearer {api_key}"}
+    payload = {"run_id": "same-run", "framework": "custom"}
+
+    first = client.post("/v1/runs", headers=headers, json=payload)
+    second = client.post("/v1/runs", headers=headers, json=payload)
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert first.json()["id"] == second.json()["id"]
+    assert second.json()["idempotent_replay"] is True
+
+
+def test_phase10_run_cannot_be_completed_twice(tmp_path):
+    client = _phase10_client(tmp_path)
+    _, api_key = _phase10_create_tenant(client)
+    headers = {"Authorization": f"Bearer {api_key}"}
+
+    started = client.post(
+        "/v1/runs",
+        headers=headers,
+        json={"run_id": "terminal-run", "framework": "custom"},
+    )
+    run_id = started.json()["id"]
+
+    first = client.post(
+        f"/v1/runs/{run_id}/complete",
+        headers=headers,
+        json={"status": "completed"},
+    )
+    second = client.post(
+        f"/v1/runs/{run_id}/complete",
+        headers=headers,
+        json={"status": "failed"},
+    )
+    assert first.status_code == 200
+    assert second.status_code == 409
+
+
+def test_phase10_monthly_quota_enforced(tmp_path):
+    client = _phase10_client(tmp_path, monthly_limit=1)
+    _, api_key = _phase10_create_tenant(client, monthly_limit=1)
+    headers = {"Authorization": f"Bearer {api_key}"}
+
+    first = client.post(
+        "/v1/runs",
+        headers=headers,
+        json={"run_id": "quota-run-1", "framework": "custom"},
+    )
+    second = client.post(
+        "/v1/runs",
+        headers=headers,
+        json={"run_id": "quota-run-2", "framework": "custom"},
+    )
+    assert first.status_code == 200
+    assert second.status_code == 429
+
+
+def test_phase10_usage_endpoint(tmp_path):
+    client = _phase10_client(tmp_path)
+    _, api_key = _phase10_create_tenant(client)
+    headers = {"Authorization": f"Bearer {api_key}"}
+
+    client.post(
+        "/v1/runs",
+        headers=headers,
+        json={"run_id": "usage-run", "framework": "custom"},
+    )
+    response = client.get("/v1/usage", headers=headers)
+
+    assert response.status_code == 200
+    assert response.json()["runs_started"] == 1
+    assert response.json()["runs_remaining"] == 4
+
+
+def test_phase10_api_key_revocation(tmp_path):
+    client = _phase10_client(tmp_path)
+    organization, api_key = _phase10_create_tenant(client)
+    headers = {
+        "x-ai-admin-token": "test-admin-token-with-more-than-24-chars"
+    }
+
+    # The key ID is the portion between aik_ and the dot.
+    key_id = api_key[4:].split(".", 1)[0]
+    revoked = client.post(
+        f"/v1/admin/keys/{key_id}/revoke",
+        headers=headers,
+    )
+    assert revoked.status_code == 200
+    assert revoked.json()["status"] == "revoked"
+
+    response = client.get(
+        "/v1/organization",
+        headers={"Authorization": f"Bearer {api_key}"},
+    )
+    assert response.status_code == 401
+
+
+def test_phase10_tenant_isolation(tmp_path):
+    client = _phase10_client(tmp_path)
+    org, key_a = _phase10_create_tenant(client)
+
+    # Create a second tenant with a different slug.
+    response = client.post(
+        "/v1/admin/organizations",
+        headers={
+            "x-ai-admin-token": "test-admin-token-with-more-than-24-chars"
+        },
+        json={"name": "Second Organization", "slug": "second-organization"},
+    )
+    assert response.status_code == 200
+    org_b = response.json()
+
+    response = client.post(
+        f"/v1/admin/organizations/{org_b['id']}/keys",
+        headers={
+            "x-ai-admin-token": "test-admin-token-with-more-than-24-chars"
+        },
+        json={"name": "Second key"},
+    )
+    key_b = response.json()["api_key"]
+
+    headers_a = {"Authorization": f"Bearer {key_a}"}
+    headers_b = {"Authorization": f"Bearer {key_b}"}
+
+    run = client.post(
+        "/v1/runs",
+        headers=headers_a,
+        json={"run_id": "private-run", "framework": "custom"},
+    ).json()
+
+    foreign = client.post(
+        f"/v1/runs/{run['id']}/complete",
+        headers=headers_b,
+        json={"status": "completed"},
+    )
+    assert foreign.status_code == 404
+
+
+def test_phase10_run_listing_is_tenant_scoped(tmp_path):
+    client = _phase10_client(tmp_path)
+    _, key_a = _phase10_create_tenant(client)
+
+    response = client.post(
+        "/v1/admin/organizations",
+        headers={
+            "x-ai-admin-token": "test-admin-token-with-more-than-24-chars"
+        },
+        json={"name": "Other Organization", "slug": "other-organization"},
+    )
+    org_b = response.json()
+
+    response = client.post(
+        f"/v1/admin/organizations/{org_b['id']}/keys",
+        headers={
+            "x-ai-admin-token": "test-admin-token-with-more-than-24-chars"
+        },
+        json={"name": "Other key"},
+    )
+    key_b = response.json()["api_key"]
+
+    client.post(
+        "/v1/runs",
+        headers={"Authorization": f"Bearer {key_a}"},
+        json={"run_id": "tenant-a-run", "framework": "custom"},
+    )
+
+    response = client.get(
+        "/v1/runs",
+        headers={"Authorization": f"Bearer {key_b}"},
+    )
+    assert response.status_code == 200
+    assert response.json()["items"] == []
+
+
+def test_phase10_audit_events_record_run_creation(tmp_path):
+    client = _phase10_client(tmp_path)
+    _, api_key = _phase10_create_tenant(client)
+    headers = {"Authorization": f"Bearer {api_key}"}
+
+    client.post(
+        "/v1/runs",
+        headers=headers,
+        json={"run_id": "audited-run", "framework": "custom"},
+    )
+    response = client.get("/v1/audit", headers=headers)
+
+    assert response.status_code == 200
+    assert any(
+        item["action"] == "run.started"
+        for item in response.json()["items"]
+    )
+
+
+def test_phase10_invalid_framework_is_rejected(tmp_path):
+    client = _phase10_client(tmp_path)
+    _, api_key = _phase10_create_tenant(client)
+
+    response = client.post(
+        "/v1/runs",
+        headers={"Authorization": f"Bearer {api_key}"},
+        json={"run_id": "bad-run", "framework": "bad framework"},
+    )
+    assert response.status_code == 422
+
+
+def test_phase10_invalid_pagination_is_rejected(tmp_path):
+    client = _phase10_client(tmp_path)
+    _, api_key = _phase10_create_tenant(client)
+
+    response = client.get(
+        "/v1/runs?limit=1000",
+        headers={"Authorization": f"Bearer {api_key}"},
+    )
+    assert response.status_code == 422

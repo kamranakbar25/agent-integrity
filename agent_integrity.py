@@ -11196,5 +11196,866 @@ def evaluate_release_gate(
     )
 
 
+
+
+# ============================================================================
+# PHASE 10 — MULTI-TENANT SAAS CONTROL PLANE
+# ============================================================================
+
+@dataclass(frozen=True)
+class SaaSSettings:
+    """Configuration for the optional Agent Integrity SaaS API."""
+    database_url: str = "sqlite:///./agent_integrity_saas.db"
+    admin_token: str = ""
+    key_pepper: str = ""
+    default_monthly_run_limit: int = 1000
+    maximum_request_bytes: int = 2_000_000
+    evidence_maximum_bytes: int = 1_000_000
+    service_name: str = "Agent Integrity SaaS"
+
+    def __post_init__(self):
+        if not isinstance(self.database_url, str) or not self.database_url.strip():
+            raise ConfigurationError("database_url is required")
+        if not isinstance(self.admin_token, str) or len(self.admin_token) < 24:
+            raise ConfigurationError("admin_token must contain at least 24 characters")
+        if not isinstance(self.key_pepper, str) or len(self.key_pepper) < 24:
+            raise ConfigurationError("key_pepper must contain at least 24 characters")
+        if (
+            isinstance(self.default_monthly_run_limit, bool)
+            or not isinstance(self.default_monthly_run_limit, int)
+            or self.default_monthly_run_limit < 1
+        ):
+            raise ConfigurationError("default_monthly_run_limit must be positive")
+        if self.maximum_request_bytes < 1024:
+            raise ConfigurationError("maximum_request_bytes is too small")
+        if self.evidence_maximum_bytes < 1024:
+            raise ConfigurationError("evidence_maximum_bytes is too small")
+
+
+class SaaSError(AgentIntegrityError):
+    code = "SAAS_ERROR"
+
+
+class SaaSAuthenticationError(SaaSError):
+    code = "SAAS_AUTHENTICATION_ERROR"
+
+
+class SaaSAuthorizationError(SaaSError):
+    code = "SAAS_AUTHORIZATION_ERROR"
+
+
+class SaaSQuotaExceeded(SaaSError):
+    code = "SAAS_QUOTA_EXCEEDED"
+
+
+class SaaSConflictError(SaaSError):
+    code = "SAAS_CONFLICT"
+
+
+class SaaSNotFoundError(SaaSError):
+    code = "SAAS_NOT_FOUND"
+
+
+def _saas_month_key():
+    return datetime.now(timezone.utc).strftime("%Y-%m")
+
+
+def _saas_secret_digest(secret: str, pepper: str) -> str:
+    return hmac.new(
+        pepper.encode("utf-8"),
+        secret.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _saas_safe_identifier(value, field_name="identifier", maximum=128):
+    if not isinstance(value, str):
+        raise ValidationError(f"{field_name} must be a string")
+    value = value.strip()
+    if not value or len(value) > maximum:
+        raise ValidationError(f"{field_name} has an invalid length")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:@/-]*", value):
+        raise ValidationError(f"{field_name} contains unsupported characters")
+    return value
+
+
+def create_saas_app(settings: SaaSSettings | None = None):
+    """
+    Create the optional FastAPI SaaS control plane.
+
+    Install:
+        pip install "agent-integrity[saas]"
+
+    Run:
+        AGENT_INTEGRITY_ADMIN_TOKEN=<long-secret>
+        AGENT_INTEGRITY_KEY_PEPPER=<different-long-secret>
+        AGENT_INTEGRITY_DATABASE_URL=postgresql+psycopg://...
+        uvicorn agent_integrity:create_saas_app --factory
+
+    The API manages tenants, API keys, run metadata, evidence and usage.
+    It deliberately does not execute untrusted customer agents.
+    """
+    try:
+        from fastapi import FastAPI, Request
+        from fastapi.responses import JSONResponse
+        from sqlalchemy import (
+            Boolean,
+            Column,
+            DateTime,
+            ForeignKey,
+            Integer,
+            String,
+            Text,
+            UniqueConstraint,
+            create_engine,
+            select,
+        )
+        from sqlalchemy.orm import declarative_base, sessionmaker
+    except ImportError as exc:
+        raise ConfigurationError(
+            "SaaS dependencies are missing. Install agent-integrity[saas]."
+        ) from exc
+
+    if settings is None:
+        settings = SaaSSettings(
+            database_url=os.getenv(
+                "AGENT_INTEGRITY_DATABASE_URL",
+                "sqlite:///./agent_integrity_saas.db",
+            ),
+            admin_token=os.getenv("AGENT_INTEGRITY_ADMIN_TOKEN", ""),
+            key_pepper=os.getenv("AGENT_INTEGRITY_KEY_PEPPER", ""),
+            default_monthly_run_limit=int(
+                os.getenv("AGENT_INTEGRITY_MONTHLY_RUN_LIMIT", "1000")
+            ),
+        )
+
+    Base = declarative_base()
+
+    class Organization(Base):
+        __tablename__ = "ai_organizations"
+
+        id = Column(String(36), primary_key=True)
+        name = Column(String(160), nullable=False)
+        slug = Column(String(100), nullable=False, unique=True, index=True)
+        status = Column(String(20), nullable=False, default="active")
+        monthly_run_limit = Column(Integer, nullable=False)
+        created_at = Column(DateTime(timezone=True), nullable=False)
+        updated_at = Column(DateTime(timezone=True), nullable=False)
+
+    class APIKey(Base):
+        __tablename__ = "ai_api_keys"
+
+        id = Column(String(36), primary_key=True)
+        organization_id = Column(
+            String(36),
+            ForeignKey("ai_organizations.id"),
+            nullable=False,
+            index=True,
+        )
+        name = Column(String(100), nullable=False)
+        secret_digest = Column(String(64), nullable=False)
+        prefix = Column(String(20), nullable=False)
+        status = Column(String(20), nullable=False, default="active")
+        created_at = Column(DateTime(timezone=True), nullable=False)
+        revoked_at = Column(DateTime(timezone=True), nullable=True)
+        last_used_at = Column(DateTime(timezone=True), nullable=True)
+
+    class AgentRun(Base):
+        __tablename__ = "ai_agent_runs"
+        __table_args__ = (
+            UniqueConstraint(
+                "organization_id",
+                "external_run_id",
+                name="uq_ai_org_external_run",
+            ),
+        )
+
+        id = Column(String(36), primary_key=True)
+        organization_id = Column(
+            String(36),
+            ForeignKey("ai_organizations.id"),
+            nullable=False,
+            index=True,
+        )
+        external_run_id = Column(String(128), nullable=False)
+        framework = Column(String(80), nullable=False)
+        status = Column(String(24), nullable=False)
+        input_fingerprint = Column(String(64), nullable=True)
+        result_fingerprint = Column(String(64), nullable=True)
+        error_code = Column(String(100), nullable=True)
+        metadata_json = Column(Text, nullable=False, default="{}")
+        created_at = Column(DateTime(timezone=True), nullable=False)
+        completed_at = Column(DateTime(timezone=True), nullable=True)
+
+    class UsageRecord(Base):
+        __tablename__ = "ai_usage_records"
+        __table_args__ = (
+            UniqueConstraint(
+                "organization_id",
+                "period",
+                name="uq_ai_usage_org_period",
+            ),
+        )
+
+        id = Column(String(36), primary_key=True)
+        organization_id = Column(
+            String(36),
+            ForeignKey("ai_organizations.id"),
+            nullable=False,
+            index=True,
+        )
+        period = Column(String(7), nullable=False)
+        runs_started = Column(Integer, nullable=False, default=0)
+        evidence_uploaded = Column(Integer, nullable=False, default=0)
+        created_at = Column(DateTime(timezone=True), nullable=False)
+        updated_at = Column(DateTime(timezone=True), nullable=False)
+
+    class EvidenceRecord(Base):
+        __tablename__ = "ai_evidence_records"
+
+        id = Column(String(36), primary_key=True)
+        organization_id = Column(
+            String(36),
+            ForeignKey("ai_organizations.id"),
+            nullable=False,
+            index=True,
+        )
+        run_id = Column(
+            String(36),
+            ForeignKey("ai_agent_runs.id"),
+            nullable=False,
+            index=True,
+        )
+        bundle_id = Column(String(128), nullable=False)
+        bundle_fingerprint = Column(String(64), nullable=False)
+        ledger_root_hash = Column(String(64), nullable=False)
+        verification_status = Column(String(20), nullable=False)
+        stored_document = Column(Text, nullable=False)
+        created_at = Column(DateTime(timezone=True), nullable=False)
+
+    class AuditEvent(Base):
+        __tablename__ = "ai_audit_events"
+
+        id = Column(String(36), primary_key=True)
+        organization_id = Column(String(36), nullable=True, index=True)
+        actor_type = Column(String(30), nullable=False)
+        action = Column(String(100), nullable=False)
+        resource_type = Column(String(60), nullable=False)
+        resource_id = Column(String(128), nullable=True)
+        details_json = Column(Text, nullable=False, default="{}")
+        created_at = Column(DateTime(timezone=True), nullable=False)
+
+    connect_args = {}
+    if settings.database_url.startswith("sqlite"):
+        connect_args["check_same_thread"] = False
+
+    engine = create_engine(
+        settings.database_url,
+        future=True,
+        pool_pre_ping=True,
+        connect_args=connect_args,
+    )
+    SessionLocal = sessionmaker(
+        bind=engine,
+        autoflush=False,
+        expire_on_commit=False,
+        future=True,
+    )
+    Base.metadata.create_all(engine)
+
+    app = FastAPI(
+        title=settings.service_name,
+        version=__version__,
+        description="Multi-tenant AI agent reliability and evidence API.",
+    )
+
+    # FastAPI resolves postponed annotations against module globals.
+    globals()["Request"] = Request
+
+    app.state.saas_settings = settings
+    app.state.saas_engine = engine
+    app.state.saas_session_factory = SessionLocal
+    app.state.saas_models = {
+        "Organization": Organization,
+        "APIKey": APIKey,
+        "AgentRun": AgentRun,
+        "UsageRecord": UsageRecord,
+        "EvidenceRecord": EvidenceRecord,
+        "AuditEvent": AuditEvent,
+    }
+
+    def now():
+        return datetime.now(timezone.utc)
+
+    def error(status_code, code, message):
+        return JSONResponse(
+            status_code=status_code,
+            content={"error": {"code": code, "message": message}},
+        )
+
+    def audit(db, organization_id, actor, action, resource, resource_id=None, details=None):
+        db.add(AuditEvent(
+            id=str(uuid.uuid4()),
+            organization_id=organization_id,
+            actor_type=actor,
+            action=action,
+            resource_type=resource,
+            resource_id=resource_id,
+            details_json=canonical_json(details or {}),
+            created_at=now(),
+        ))
+
+    def validate_payload(payload, required=()):
+        if not isinstance(payload, dict):
+            raise ValidationError("JSON body must be an object")
+        for field_name in required:
+            if field_name not in payload:
+                raise ValidationError(f"Missing required field: {field_name}")
+        return payload
+
+    def require_admin(request):
+        supplied = request.headers.get("x-ai-admin-token", "")
+        if not supplied or not hmac.compare_digest(
+            supplied.encode("utf-8"),
+            settings.admin_token.encode("utf-8"),
+        ):
+            raise SaaSAuthenticationError("Invalid administrator credentials")
+
+    def require_api_key(request, db):
+        authorization = request.headers.get("authorization", "")
+        if not authorization.startswith("Bearer "):
+            raise SaaSAuthenticationError("Bearer API key required")
+
+        raw = authorization[7:].strip()
+        if not raw.startswith("aik_") or "." not in raw:
+            raise SaaSAuthenticationError("Malformed API key")
+
+        key_id, secret = raw[4:].split(".", 1)
+        key_id = _saas_safe_identifier(key_id, "key_id", 64)
+
+        key = db.get(APIKey, key_id)
+        if key is None or key.status != "active":
+            raise SaaSAuthenticationError("API key is inactive or unknown")
+
+        candidate = _saas_secret_digest(secret, settings.key_pepper)
+        if not hmac.compare_digest(candidate, key.secret_digest):
+            raise SaaSAuthenticationError("Invalid API key")
+
+        organization = db.get(Organization, key.organization_id)
+        if organization is None or organization.status != "active":
+            raise SaaSAuthorizationError("Organization is inactive")
+
+        key.last_used_at = now()
+        return key, organization
+
+    def get_usage(db, organization_id, lock=False):
+        period = _saas_month_key()
+        statement = select(UsageRecord).where(
+            UsageRecord.organization_id == organization_id,
+            UsageRecord.period == period,
+        )
+        if lock:
+            statement = statement.with_for_update()
+        usage = db.execute(statement).scalar_one_or_none()
+
+        if usage is None:
+            usage = UsageRecord(
+                id=str(uuid.uuid4()),
+                organization_id=organization_id,
+                period=period,
+                runs_started=0,
+                evidence_uploaded=0,
+                created_at=now(),
+                updated_at=now(),
+            )
+            db.add(usage)
+            db.flush()
+        return usage
+
+    @app.middleware("http")
+    async def enforce_request_size(request, call_next):
+        content_length = request.headers.get("content-length")
+        if content_length:
+            try:
+                if int(content_length) > settings.maximum_request_bytes:
+                    return error(413, "REQUEST_TOO_LARGE", "Request body exceeds configured limit")
+            except ValueError:
+                return error(400, "INVALID_CONTENT_LENGTH", "Invalid Content-Length header")
+        return await call_next(request)
+
+    @app.exception_handler(SaaSAuthenticationError)
+    async def authentication_error_handler(request, exc):
+        return error(401, exc.code, exc.message)
+
+    @app.exception_handler(SaaSAuthorizationError)
+    async def authorization_error_handler(request, exc):
+        return error(403, exc.code, exc.message)
+
+    @app.exception_handler(SaaSQuotaExceeded)
+    async def quota_error_handler(request, exc):
+        return error(429, exc.code, exc.message)
+
+    @app.exception_handler(SaaSNotFoundError)
+    async def not_found_error_handler(request, exc):
+        return error(404, exc.code, exc.message)
+
+    @app.exception_handler(SaaSConflictError)
+    async def conflict_error_handler(request, exc):
+        return error(409, exc.code, exc.message)
+
+    @app.exception_handler(ValidationError)
+    async def validation_error_handler(request, exc):
+        return error(422, exc.code, exc.message)
+
+    @app.get("/health")
+    def health():
+        return {
+            "status": "ok",
+            "service": settings.service_name,
+            "version": __version__,
+        }
+
+    @app.post("/v1/admin/organizations")
+    def create_organization(payload: dict, request: Request):
+        require_admin(request)
+        validate_payload(payload, ("name", "slug"))
+
+        name = payload["name"]
+        slug = payload["slug"]
+        if not isinstance(name, str) or not 2 <= len(name.strip()) <= 160:
+            raise ValidationError("Organization name must be 2–160 characters")
+        if not isinstance(slug, str) or not re.fullmatch(
+            r"[a-z0-9][a-z0-9-]{1,98}[a-z0-9]", slug
+        ):
+            raise ValidationError("Slug must be lowercase alphanumeric with hyphens")
+
+        limit = payload.get(
+            "monthly_run_limit",
+            settings.default_monthly_run_limit,
+        )
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValidationError("monthly_run_limit must be a positive integer")
+
+        with SessionLocal() as db:
+            existing = db.execute(
+                select(Organization).where(Organization.slug == slug)
+            ).scalar_one_or_none()
+            if existing:
+                raise SaaSConflictError("Organization slug already exists")
+
+            timestamp = now()
+            organization = Organization(
+                id=str(uuid.uuid4()),
+                name=name.strip(),
+                slug=slug,
+                status="active",
+                monthly_run_limit=limit,
+                created_at=timestamp,
+                updated_at=timestamp,
+            )
+            db.add(organization)
+            audit(
+                db, organization.id, "admin", "organization.created",
+                "organization", organization.id, {"slug": slug},
+            )
+            db.commit()
+            return {
+                "id": organization.id,
+                "name": organization.name,
+                "slug": organization.slug,
+                "status": organization.status,
+                "monthly_run_limit": organization.monthly_run_limit,
+                "created_at": organization.created_at.isoformat(),
+            }
+
+    @app.post("/v1/admin/organizations/{organization_id}/keys")
+    def create_api_key(organization_id: str, payload: dict, request: Request):
+        require_admin(request)
+        validate_payload(payload, ("name",))
+        name = payload["name"]
+        if not isinstance(name, str) or not 2 <= len(name.strip()) <= 100:
+            raise ValidationError("Key name must be 2–100 characters")
+
+        with SessionLocal() as db:
+            organization = db.get(Organization, organization_id)
+            if organization is None:
+                raise SaaSNotFoundError("Organization not found")
+            if organization.status != "active":
+                raise SaaSAuthorizationError("Organization is inactive")
+
+            key_id = uuid.uuid4().hex
+            secret = secrets.token_urlsafe(36)
+            raw_key = f"aik_{key_id}.{secret}"
+            key = APIKey(
+                id=key_id,
+                organization_id=organization.id,
+                name=name.strip(),
+                secret_digest=_saas_secret_digest(secret, settings.key_pepper),
+                prefix=f"aik_{key_id[:8]}",
+                status="active",
+                created_at=now(),
+            )
+            db.add(key)
+            audit(
+                db, organization.id, "admin", "api_key.created",
+                "api_key", key.id, {"name": key.name, "prefix": key.prefix},
+            )
+            db.commit()
+            return {
+                "id": key.id,
+                "name": key.name,
+                "prefix": key.prefix,
+                "api_key": raw_key,
+                "warning": "This secret is shown once. Store it securely.",
+            }
+
+    @app.post("/v1/admin/keys/{key_id}/revoke")
+    def revoke_api_key(key_id: str, request: Request):
+        require_admin(request)
+        with SessionLocal() as db:
+            key = db.get(APIKey, key_id)
+            if key is None:
+                raise SaaSNotFoundError("API key not found")
+            if key.status == "revoked":
+                return {"id": key.id, "status": "revoked"}
+            key.status = "revoked"
+            key.revoked_at = now()
+            audit(
+                db, key.organization_id, "admin", "api_key.revoked",
+                "api_key", key.id,
+            )
+            db.commit()
+            return {"id": key.id, "status": key.status}
+
+    @app.get("/v1/organization")
+    def organization_info(request: Request):
+        with SessionLocal() as db:
+            key, organization = require_api_key(request, db)
+            db.commit()
+            return {
+                "id": organization.id,
+                "name": organization.name,
+                "slug": organization.slug,
+                "status": organization.status,
+                "monthly_run_limit": organization.monthly_run_limit,
+            }
+
+    @app.post("/v1/runs")
+    def start_run(payload: dict, request: Request):
+        validate_payload(payload, ("run_id", "framework"))
+        external_run_id = _saas_safe_identifier(
+            payload["run_id"], "run_id", 128
+        )
+        framework = _saas_safe_identifier(
+            payload["framework"], "framework", 80
+        )
+        metadata = payload.get("metadata", {})
+        if not isinstance(metadata, dict):
+            raise ValidationError("metadata must be an object")
+        metadata_json = canonical_json(metadata)
+        if len(metadata_json.encode("utf-8")) > 32_000:
+            raise ValidationError("metadata exceeds 32 KB")
+
+        input_value = payload.get("input")
+        input_fingerprint = (
+            json_fingerprint(input_value) if "input" in payload else None
+        )
+
+        with SessionLocal() as db:
+            key, organization = require_api_key(request, db)
+
+            existing = db.execute(
+                select(AgentRun).where(
+                    AgentRun.organization_id == organization.id,
+                    AgentRun.external_run_id == external_run_id,
+                )
+            ).scalar_one_or_none()
+
+            if existing is not None:
+                if existing.framework != framework:
+                    raise SaaSConflictError(
+                        "run_id already exists with a different framework"
+                    )
+                db.commit()
+                return {
+                    "id": existing.id,
+                    "run_id": existing.external_run_id,
+                    "status": existing.status,
+                    "idempotent_replay": True,
+                }
+
+            usage = get_usage(db, organization.id, lock=True)
+            if usage.runs_started >= organization.monthly_run_limit:
+                raise SaaSQuotaExceeded("Monthly run quota exceeded")
+
+            timestamp = now()
+            run = AgentRun(
+                id=str(uuid.uuid4()),
+                organization_id=organization.id,
+                external_run_id=external_run_id,
+                framework=framework,
+                status="running",
+                input_fingerprint=input_fingerprint,
+                metadata_json=metadata_json,
+                created_at=timestamp,
+            )
+            usage.runs_started += 1
+            usage.updated_at = timestamp
+            db.add(run)
+            audit(
+                db, organization.id, "api_key", "run.started",
+                "run", run.id, {"framework": framework},
+            )
+            db.commit()
+            return {
+                "id": run.id,
+                "run_id": run.external_run_id,
+                "status": run.status,
+                "idempotent_replay": False,
+            }
+
+    @app.post("/v1/runs/{run_id}/complete")
+    def complete_run(run_id: str, payload: dict, request: Request):
+        validate_payload(payload, ("status",))
+        status = payload["status"]
+        if status not in ("completed", "failed", "cancelled"):
+            raise ValidationError(
+                "status must be completed, failed or cancelled"
+            )
+
+        result = payload.get("result")
+        error_code = payload.get("error_code")
+        if error_code is not None:
+            error_code = _saas_safe_identifier(
+                error_code, "error_code", 100
+            )
+
+        with SessionLocal() as db:
+            key, organization = require_api_key(request, db)
+            run = db.execute(
+                select(AgentRun).where(
+                    AgentRun.id == run_id,
+                    AgentRun.organization_id == organization.id,
+                )
+            ).scalar_one_or_none()
+            if run is None:
+                raise SaaSNotFoundError("Run not found")
+            if run.status != "running":
+                raise SaaSConflictError("Run is already terminal")
+
+            run.status = status
+            run.error_code = error_code
+            if "result" in payload:
+                run.result_fingerprint = json_fingerprint(result)
+            run.completed_at = now()
+            audit(
+                db, organization.id, "api_key", "run.completed",
+                "run", run.id, {"status": status, "error_code": error_code},
+            )
+            db.commit()
+            return {
+                "id": run.id,
+                "run_id": run.external_run_id,
+                "status": run.status,
+                "result_fingerprint": run.result_fingerprint,
+            }
+
+    @app.get("/v1/runs")
+    def list_runs(request: Request, limit: int = 50, offset: int = 0):
+        if not 1 <= limit <= 100:
+            raise ValidationError("limit must be between 1 and 100")
+        if offset < 0:
+            raise ValidationError("offset cannot be negative")
+
+        with SessionLocal() as db:
+            key, organization = require_api_key(request, db)
+            rows = db.execute(
+                select(AgentRun)
+                .where(AgentRun.organization_id == organization.id)
+                .order_by(AgentRun.created_at.desc())
+                .limit(limit)
+                .offset(offset)
+            ).scalars().all()
+            db.commit()
+            return {
+                "items": [
+                    {
+                        "id": row.id,
+                        "run_id": row.external_run_id,
+                        "framework": row.framework,
+                        "status": row.status,
+                        "created_at": row.created_at.isoformat(),
+                        "completed_at": (
+                            row.completed_at.isoformat()
+                            if row.completed_at else None
+                        ),
+                    }
+                    for row in rows
+                ],
+                "limit": limit,
+                "offset": offset,
+            }
+
+    @app.post("/v1/runs/{run_id}/evidence")
+    def upload_evidence(run_id: str, payload: dict, request: Request):
+        validate_payload(payload, ("bundle",))
+        bundle = payload["bundle"]
+        if not isinstance(bundle, dict):
+            raise ValidationError("bundle must be a JSON object")
+
+        serialized = canonical_json(bundle)
+        encoded = serialized.encode("utf-8")
+        if len(encoded) > settings.evidence_maximum_bytes:
+            raise ValidationError("Evidence bundle exceeds configured size")
+
+        if not verify_evidence_bundle(bundle):
+            raise ValidationError(
+                "Evidence bundle failed fingerprint or ledger verification"
+            )
+
+        bundle_id = _sa_safe_identifier(
+            bundle["bundle_id"], "bundle_id", 128
+        )
+        root_hash = bundle["ledger_root_hash"]
+        if not isinstance(root_hash, str) or not re.fullmatch(
+            r"[a-f0-9]{64}", root_hash
+        ):
+            raise ValidationError("Invalid evidence ledger root hash")
+
+        fingerprint = sha256(encoded)
+
+        with SessionLocal() as db:
+            key, organization = require_api_key(request, db)
+            run = db.execute(
+                select(AgentRun).where(
+                    AgentRun.id == run_id,
+                    AgentRun.organization_id == organization.id,
+                )
+            ).scalar_one_or_none()
+            if run is None:
+                raise SaaSNotFoundError("Run not found")
+
+            existing = db.execute(
+                select(EvidenceRecord).where(
+                    EvidenceRecord.organization_id == organization.id,
+                    EvidenceRecord.bundle_fingerprint == fingerprint,
+                )
+            ).scalar_one_or_none()
+            if existing:
+                db.commit()
+                return {
+                    "id": existing.id,
+                    "bundle_id": existing.bundle_id,
+                    "verification_status": "verified",
+                    "idempotent_replay": True,
+                }
+
+            usage = get_usage(db, organization.id, lock=True)
+            record = EvidenceRecord(
+                id=str(uuid.uuid4()),
+                organization_id=organization.id,
+                run_id=run.id,
+                bundle_id=bundle_id,
+                bundle_fingerprint=fingerprint,
+                ledger_root_hash=root_hash,
+                verification_status="verified",
+                stored_document=serialized,
+                created_at=now(),
+            )
+            usage.evidence_uploaded += 1
+            usage.updated_at = now()
+            db.add(record)
+            audit(
+                db, organization.id, "api_key", "evidence.verified",
+                "evidence", record.id,
+                {
+                    "bundle_id": bundle_id,
+                    "fingerprint": fingerprint,
+                    "ledger_root_hash": root_hash,
+                },
+            )
+            db.commit()
+            return {
+                "id": record.id,
+                "bundle_id": record.bundle_id,
+                "bundle_fingerprint": record.bundle_fingerprint,
+                "ledger_root_hash": record.ledger_root_hash,
+                "verification_status": record.verification_status,
+                "idempotent_replay": False,
+            }
+
+    @app.get("/v1/usage")
+    def usage_summary(request: Request):
+        with SessionLocal() as db:
+            key, organization = require_api_key(request, db)
+            usage = get_usage(db, organization.id)
+            result = {
+                "period": usage.period,
+                "runs_started": usage.runs_started,
+                "evidence_uploaded": usage.evidence_uploaded,
+                "monthly_run_limit": organization.monthly_run_limit,
+                "runs_remaining": max(
+                    0,
+                    organization.monthly_run_limit - usage.runs_started,
+                ),
+            }
+            db.commit()
+            return result
+
+    @app.get("/v1/evidence/{evidence_id}")
+    def get_evidence(evidence_id: str, request: Request):
+        with SessionLocal() as db:
+            key, organization = require_api_key(request, db)
+            record = db.execute(
+                select(EvidenceRecord).where(
+                    EvidenceRecord.id == evidence_id,
+                    EvidenceRecord.organization_id == organization.id,
+                )
+            ).scalar_one_or_none()
+            if record is None:
+                raise SaaSNotFoundError("Evidence record not found")
+            document = json.loads(record.stored_document)
+            db.commit()
+            return {
+                "id": record.id,
+                "bundle_id": record.bundle_id,
+                "bundle_fingerprint": record.bundle_fingerprint,
+                "ledger_root_hash": record.ledger_root_hash,
+                "verification_status": record.verification_status,
+                "bundle": document,
+            }
+
+    @app.get("/v1/audit")
+    def list_audit_events(request: Request, limit: int = 50):
+        if not 1 <= limit <= 100:
+            raise ValidationError("limit must be between 1 and 100")
+        with SessionLocal() as db:
+            key, organization = require_api_key(request, db)
+            rows = db.execute(
+                select(AuditEvent)
+                .where(AuditEvent.organization_id == organization.id)
+                .order_by(AuditEvent.created_at.desc())
+                .limit(limit)
+            ).scalars().all()
+            db.commit()
+            return {
+                "items": [
+                    {
+                        "id": row.id,
+                        "action": row.action,
+                        "resource_type": row.resource_type,
+                        "resource_id": row.resource_id,
+                        "details": json.loads(row.details_json),
+                        "created_at": row.created_at.isoformat(),
+                    }
+                    for row in rows
+                ]
+            }
+
+    return app
+
+
+
+
 if __name__ == "__main__":
     raise SystemExit(main())
