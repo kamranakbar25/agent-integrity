@@ -11776,6 +11776,10 @@ def create_saas_app(settings: SaaSSettings | None = None):
                     raise SaaSConflictError(
                         "run_id already exists with a different framework"
                     )
+                if existing.input_fingerprint != input_fingerprint:
+                    raise SaaSConflictError(
+                        "run_id already exists with a different input payload"
+                    )
                 db.commit()
                 return {
                     "id": existing.id,
@@ -11913,7 +11917,7 @@ def create_saas_app(settings: SaaSSettings | None = None):
                 "Evidence bundle failed fingerprint or ledger verification"
             )
 
-        bundle_id = _sa_safe_identifier(
+        bundle_id = _saas_safe_identifier(
             bundle["bundle_id"], "bundle_id", 128
         )
         root_hash = bundle["ledger_root_hash"]
@@ -11942,6 +11946,10 @@ def create_saas_app(settings: SaaSSettings | None = None):
                 )
             ).scalar_one_or_none()
             if existing:
+                if existing.run_id != run.id:
+                    raise SaaSConflictError(
+                        "Evidence bundle is already associated with another run"
+                    )
                 db.commit()
                 return {
                     "id": existing.id,
